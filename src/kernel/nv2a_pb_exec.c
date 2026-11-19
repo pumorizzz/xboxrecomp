@@ -2993,11 +2993,19 @@ void nv2a_pb_exec_sync(void)
  * right after its vertex program, on the thread that ran it: s_xbv/s_xbe at
  * the position of the first use of a vertex, as s_xf. s_xb_on while a batch
  * for a back end is being shared out; s_xb_n entries are good. The triangles
- * then copy 160 bytes a corner instead of converting it. */
+ * then copy 160 bytes a corner instead of converting it, and they point at
+ * the first use of a vertex (xf_at), so the cache below hits at that position. */
 static Nv2aVshOutput *s_xf;     /* about 7 MB, so allocated by the first batch that
                                  * transforms rather than carried in every build that
                                  * never turns the executor on */
 static uint32_t *s_xsrc;        /* for each position, whose result it takes */
+/* 1 while s_xsrc maps the batch's positions (the threaded reuse path): position
+ * i's vertex is at s_xf[s_xsrc[i]]; 0: at s_xf[i]. */
+static int s_xf_mapped;
+static inline const Nv2aVshOutput *xf_at(uint32_t i)
+{
+    return &s_xf[s_xf_mapped ? s_xsrc[i] : i];
+}
 static Nv2aVertex *s_xbv;
 static Nv2aVertexEx *s_xbe;
 static int s_xb_on;
@@ -3600,7 +3608,7 @@ static void raster_points(uint32_t n)
     int k, s;
 
     for (i = 0; i < n; i++) {
-        const Nv2aVshOutput *v = &s_xf[i];
+        const Nv2aVshOutput *v = xf_at(i);
         float size = v->pts > 0.0f ? v->pts : fixed;
         if (size > 63.875f)        /* the hardware's limit, D3D's MaxPointSize */
             size = 63.875f;
@@ -3637,8 +3645,9 @@ static void raster_batch_program(void)
     RS.zclip_min = reg_f(0x0394);                  /* SET_CLIP_MIN */
     RS.zclip_max = reg_f(0x0398);                  /* SET_CLIP_MAX */
     RS.zclip_on = RS.zclip_max > RS.zclip_min;
+    s_xf_mapped = 0;
 
-    if (!s_xf && !(s_xf = (Nv2aVshOutput *)calloc(NV_MAX_INDICES, sizeof *s_xf)))
+    if (!s_xf &&!(s_xf = (Nv2aVshOutput *)calloc(NV_MAX_INDICES, sizeof *s_xf)))
         return;
     if (!s_xu && !(s_xu = (uint32_t *)calloc(NV_MAX_INDICES, sizeof *s_xu)))
         return;
@@ -3664,8 +3673,10 @@ static void raster_batch_program(void)
             s_gpu.verts_cxt += n;
         else if (vsh_threads() > 1) {
             /* The same reuse, with the runs on several threads: first which
-             * positions run and which take another's result, then the runs,
-             * then the copies. */
+             * positions run and which take another's result, then the runs;
+             * the triangles read a repeated position through s_xsrc (xf_at)
+             * instead of a 116-byte copy for each index (~42 thousand a heavy
+             * Carbon frame, ~1 ms of the Deck imitation). */
             uint32_t nu = 0;
 
             for (i = 0; i < n; i++) {
@@ -3692,9 +3703,7 @@ static void raster_batch_program(void)
                 s_xb_on = 0;
                 return;                                /* no program loaded */
             }
-            for (i = 0; i < n; i++)
-                if (s_xsrc[i] != i)
-                    s_xf[i] = s_xf[s_xsrc[i]];
+            s_xf_mapped = 1;
             goto transformed;
         }
         for (i = 0; i < n; i++) {
@@ -3753,8 +3762,8 @@ transformed:
                 fetch_attr(&s_gpu.attr[0], s_gpu.idx[i], in);
                 fprintf(stderr, "  [FFP]   v%u (%g %g %g %g) -> (%g %g %g, w %g)\n",
                         s_gpu.idx[i], in[0], in[1], in[2], in[3],
-                        s_xf[i].pos[0], s_xf[i].pos[1], s_xf[i].pos[2],
-                        s_xf[i].pos[3]);
+                        xf_at(i)->pos[0], xf_at(i)->pos[1], xf_at(i)->pos[2],
+                        xf_at(i)->pos[3]);
             }
         }
     }
@@ -3800,8 +3809,8 @@ transformed:
             }
             for (i = 0; i < 3; i++)
                 fprintf(stderr, "[VTRACE]   out%u pos %g %g %g %g\n", i,
-                        s_xf[i].pos[0], s_xf[i].pos[1], s_xf[i].pos[2],
-                        s_xf[i].pos[3]);
+                        xf_at(i)->pos[0], xf_at(i)->pos[1], xf_at(i)->pos[2],
+                        xf_at(i)->pos[3]);
         }
     }
     for (i = 0; i < NV2A_VSH_INPUTS; i++) {
@@ -3822,27 +3831,27 @@ transformed:
     switch (s_gpu.prim) {
     case NV_PRIM_TRIANGLES:
         for (i = 0; i + 2 < n; i += 3)
-            raster_xf_clipped(&s_xf[i], &s_xf[i+1], &s_xf[i+2]);
+            raster_xf_clipped(xf_at(i), xf_at(i+1), xf_at(i+2));
         break;
     case NV_PRIM_TRIANGLE_STRIP:
         for (i = 0; i + 2 < n; i++)
-            raster_xf_clipped(&s_xf[i], &s_xf[i+1], &s_xf[i+2]);
+            raster_xf_clipped(xf_at(i), xf_at(i+1), xf_at(i+2));
         break;
     case NV_PRIM_TRIANGLE_FAN:
     case NV_PRIM_POLYGON:
         for (i = 1; i + 1 < n; i++)
-            raster_xf_clipped(&s_xf[0], &s_xf[i], &s_xf[i+1]);
+            raster_xf_clipped(xf_at(0), xf_at(i), xf_at(i+1));
         break;
     case NV_PRIM_QUADS:
         for (i = 0; i + 3 < n; i += 4) {
-            raster_xf_clipped(&s_xf[i], &s_xf[i+1], &s_xf[i+2]);
-            raster_xf_clipped(&s_xf[i], &s_xf[i+2], &s_xf[i+3]);
+            raster_xf_clipped(xf_at(i), xf_at(i+1), xf_at(i+2));
+            raster_xf_clipped(xf_at(i), xf_at(i+2), xf_at(i+3));
         }
         break;
     case NV_PRIM_QUAD_STRIP:
         for (i = 0; i + 3 < n; i += 2) {
-            raster_xf_clipped(&s_xf[i], &s_xf[i+1], &s_xf[i+3]);
-            raster_xf_clipped(&s_xf[i], &s_xf[i+3], &s_xf[i+2]);
+            raster_xf_clipped(xf_at(i), xf_at(i+1), xf_at(i+3));
+            raster_xf_clipped(xf_at(i), xf_at(i+3), xf_at(i+2));
         }
         break;
     case NV_PRIM_POINTS:
@@ -4242,10 +4251,10 @@ static void draw_primitive(void)
             if ((s_gpu.xf_mode & 3) == 2 && s_xf)
                 fprintf(stderr, "[FTRACE]     v0 %g %g %g %g  v1 %g %g  v2 %g %g"
                         "  pts %g %g %g%c",
-                        s_xf[0].pos[0], s_xf[0].pos[1], s_xf[0].pos[2],
-                        s_xf[0].pos[3], s_xf[1].pos[0], s_xf[1].pos[1],
-                        s_xf[2].pos[0], s_xf[2].pos[1],
-                        s_xf[0].pts, s_xf[1].pts, s_xf[2].pts, 10);
+                        xf_at(0)->pos[0], xf_at(0)->pos[1], xf_at(0)->pos[2],
+                        xf_at(0)->pos[3], xf_at(1)->pos[0], xf_at(1)->pos[1],
+                        xf_at(2)->pos[0], xf_at(2)->pos[1],
+                        xf_at(0)->pts, xf_at(1)->pts, xf_at(2)->pts, 10);
             if (s_gpu.rc_seen) {
                 int st;
                 fprintf(stderr, "[FTRACE]     rc stages %u ctl %08X prog %05X fin %08X %08X",
@@ -4266,10 +4275,10 @@ static void draw_primitive(void)
             }
             if ((s_gpu.xf_mode & 3) == 2 && s_xf)
                 fprintf(stderr, "[FTRACE]     v0 d0 %g %g %g %g d1 %g %g %g %g t0 %g %g %g %g%c",
-                        s_xf[0].d0[0], s_xf[0].d0[1], s_xf[0].d0[2], s_xf[0].d0[3],
-                        s_xf[0].d1[0], s_xf[0].d1[1], s_xf[0].d1[2], s_xf[0].d1[3],
-                        s_xf[0].tex[0][0], s_xf[0].tex[0][1], s_xf[0].tex[0][2],
-                        s_xf[0].tex[0][3], 10);
+                        xf_at(0)->d0[0], xf_at(0)->d0[1], xf_at(0)->d0[2], xf_at(0)->d0[3],
+                        xf_at(0)->d1[0], xf_at(0)->d1[1], xf_at(0)->d1[2], xf_at(0)->d1[3],
+                        xf_at(0)->tex[0][0], xf_at(0)->tex[0][1], xf_at(0)->tex[0][2],
+                        xf_at(0)->tex[0][3], 10);
             if ((s_gpu.xf_mode & 3) == 2) {
                 uint32_t r;
                 for (r = 112; r < 116; r++) {

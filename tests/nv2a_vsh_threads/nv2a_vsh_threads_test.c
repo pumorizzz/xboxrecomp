@@ -35,7 +35,14 @@
  *     with repeated indices (t4), a texture whose size is not 1 so u and v
  *     scale (t5), fog (t6), the polygon offset, which draws copies (t7),
  *     triangles through the near plane, which are clipped into copies (t8),
- *     strips and fans (t9).
+ *     strips and fans (t9). The triangles read a repeated index through the
+ *     first use of its vertex (s_xsrc) instead of a copy for each index: a
+ *     corner read from the wrong place would be a stale vertex, so t4-t9 are
+ *     the check of that, in both arrays.
+ *   - t11: the same on the software path (no back end): the colour surface
+ *     after the grid with 8 threads equals the 1-thread one byte for byte, the
+ *     surface filled before each pass and another batch drawn between.
+ *   - t12: points on repeated indices (SET_POINT_SIZE 4 px): both arrays equal.
  *
  * Harness as tests/nv2a_points. */
 #include <math.h>
@@ -362,6 +369,80 @@ static void same_both(void (*draw)(void), const char *what, int want_hits)
     }
 }
 
+/* mov oPos, v0 ; mul R0, v0, c[10] ; mad oD0, R0, R0, c[12] (final) */
+static void mesh_program(void)
+{
+    uint32_t w[3][4];
+    memset(w, 0, sizeof w);
+    w[0][1] = (1u << 21) | (0u << 9) | 0x1Bu;
+    w[0][2] = 2u << 26;
+    w[0][3] = (0xFu << 12) | (1u << 11);
+    w[1][1] = (2u << 21) | (10u << 13) | (0u << 9) | 0x1Bu;
+    w[1][2] = (2u << 26) | (0x1Bu << 17) | (3u << 11);
+    w[1][3] = (0xFu << 24) | (0u << 20);
+    w[2][1] = (4u << 21) | (12u << 13) | 0x1Bu;
+    w[2][2] = (1u << 26) | (0x1Bu << 17) | (1u << 11) | (0x1Bu << 2);
+    w[2][3] = (3u << 28) | (0xFu << 12) | (1u << 11) | (3u << 3) | 1u;
+    load_program((const uint32_t (*)[4])w, 3);
+    set_const(10, 0.013f, 0.007f, 0.003f, 0.5f);
+    set_const(12, 0.25f, 0.125f, 0.0f, 0.0f);
+}
+
+static void d_points(void)
+{
+    uint32_t i;
+    s_be.n = 0;
+    m(0x043C, 32);                           /* SET_POINT_SIZE: 4 px, 6.3 fixed */
+    m(0x17FC, 1);                            /* BEGIN_END: points */
+    for (i = 0; i + 1 < 1404; i += 2)
+        m(0x1800, s_ix[i] | ((uint32_t)s_ix[i + 1] << 16));
+    m(0x17FC, 0);
+    nv2a_pb_exec_sync();
+}
+
+/* The grid drawn by the software rasteriser (no back end) with 1 thread, then
+ * with 8 after another batch: the colour surface the same, byte for byte. The
+ * surface is filled with another value before each pass, so a pass that drew
+ * nothing (or from stale vertices) cannot match by leaving the last one's. */
+static void surface_same(void)
+{
+    static uint8_t one[W * H * 4];
+    uint8_t *surf = s_mem + COLOR_AT;
+    uint32_t i, drawn = 0;
+
+    memset(surf, 0x5A, W * H * 4);
+    nv2a_pb_exec_set_vsh_threads(1);
+    draw_grid();
+    memcpy(one, surf, sizeof one);
+    for (i = 0; i < sizeof one; i += 4)
+        drawn += one[i] != 0x5A || one[i + 1] != 0x5A || one[i + 2] != 0x5A;
+    CHECK(drawn > 0);
+    /* another batch, the grid 3 px to the right (and another colour): the
+     * positions a stale s_xf would hold are not the grid's */
+    for (i = 0; i < NV; i++) {
+        float p[3];
+        memcpy(p, s_mem + POS_AT + 12u * i, 12);
+        p[0] += 3.0f;
+        memcpy(s_mem + 0x74000u + 12u * i, p, 12);
+    }
+    memset(surf, 0xC3, W * H * 4);
+    set_const(12, 99.0f, 99.0f, 99.0f, 99.0f);
+    m(0x1720, 0x74000u);
+    draw_grid();
+    m(0x1720, POS_AT);
+    memset(surf, 0x5A, W * H * 4);                          /* the fill of pass one */
+    set_const(12, 0.25f, 0.125f, 0.0f, 0.0f);
+    nv2a_pb_exec_set_vsh_threads(8);
+    draw_grid();
+    if (memcmp(one, surf, sizeof one) != 0) {
+        for (i = 0; i < sizeof one && one[i] == surf[i]; i++)
+            ;
+        printf("FAIL: t11 software surface differs from the 1-thread one at byte %u (%02X, want %02X)\n",
+               i, surf[i], one[i]);
+        s_fail = 1;
+    }
+}
+
 int main(void)
 {
     static Nv2aVertexEx one[NI];
@@ -497,6 +578,19 @@ int main(void)
     /* (t9) strips and fans. */
     same_both(d_strip, "t9 strip", 1);
     same_both(d_fan, "t9 fan", 1);
+
+    /* (t11, t12) the plain mesh program, the texture and the fog off */
+    mesh_program();
+    m(0x1B00, 0x70000);                                    /* stage 0 away from the colour surface */
+    m(0x02A4, 0);                                          /* fog off */
+    /* (t12) points on repeated indices: a repeated index's corner is read
+     * through s_xsrc, the same as the copy the 1-thread run makes. */
+    same_both(d_points, "t12 points", 0);
+    CHECK(s_be.n > 0);
+    /* (t11) the software path: no back end, the surface itself. */
+    nv2a_backend_register(NULL);
+    surface_same();
+    nv2a_backend_register(&s_backend);
 
     nv2a_backend_register(NULL);
     free(s_be.v);
