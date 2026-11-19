@@ -2473,6 +2473,8 @@ static struct {
     uint32_t window_no;                 /* boundaries so far (RECOMP_FRAME_SKIP_TRACE) */
     double R;                           /* auto: the presenter's rate, shows per tick */
     uint8_t r_shown[FS_RATE_N], r_gap[FS_RATE_N];   /* ... over the last FS_RATE_N flips */
+    uint8_t r_held[FS_RATE_N];          /* the cadence wanted this flip shown, the chain or GPU held it */
+    unsigned held;                      /* how many of the last FS_RATE_N flips were held */
     int r_at, r_n;
     double credit;                      /* auto: shows owed by it, in its phase */
     uint64_t k_shown;
@@ -3655,6 +3657,7 @@ static ID3D11VertexShader *s_pvs;
 static ID3D11PixelShader *s_pps;
 static ID3D11Buffer *s_cb_present;
 static int s_fs_auto;                    /* RECOMP_FRAME_SKIP=auto: a flip-model chain */
+static int s_fs_rate_rule;               /* RECOMP_FRAME_SKIP_FORECAST=rate: the rate and credit alone, as before */
 static int s_flip_model;                 /* the chain is FLIP_DISCARD with a waitable */
 static HANDLE s_waitable;                /* its frame latency waitable object */
 static int s_have_token;                 /* the waitable was taken, nothing presented on it */
@@ -4112,7 +4115,18 @@ static int present_ready(int *why)
  * the interval between shows forecast this before: at 45 the intervals go
  * 1-1-2, the EMA swung between them, and a window that was then shown was
  * often logged and drawn at the flip ("shown a skipped window", 150 in 10 s),
- * which in turn held the next show back on the GPU. */
+ * which in turn held the next show back on the GPU.
+ *
+ * The rate is the presenter's only while it holds flips back. When the
+ * executor itself is late (flips 1-1-2 ticks apart on a Deck, the presenter
+ * ready at each), R is the rate of flips, 0.6-0.75, not the presenter's, and a
+ * show at a credit under one zeroes the credit: the forecast then said SKIP
+ * every cycle, the window was journalled and the next flip, the presenter
+ * ready, replayed it (Carbon, the Matron talking to the Mayor, 10 s: logged
+ * 23754 ops, 2.5 GB, replayed = mispredicted 139, skipped 0). So the forecast
+ * uses the credit and R only if the presenter or the GPU held a flip back
+ * within the last FS_RATE_N (s_fs.held); with none, the next window is shown
+ * as the cadence wants. RECOMP_FRAME_SKIP_FORECAST=rate: always the rate. */
 #define FS_CREDIT_EDGE 0.05
 static int gpu_pace(uint32_t va, uint64_t tick, int cad, int cad_next)
 {
@@ -4178,21 +4192,27 @@ static int gpu_pace(uint32_t va, uint64_t tick, int cad, int cad_next)
     }
     if (cad && s_fs_auto) {             /* the rate: shows over ticks, the last FS_RATE_N flips */
         int i;
-        unsigned sh = 0, tk = 0;
+        unsigned sh = 0, tk = 0, hd = 0;
         s_fs.r_shown[s_fs.r_at] = (uint8_t)show;
         s_fs.r_gap[s_fs.r_at] = (uint8_t)(gap > 255 ? 255 : gap);
+        s_fs.r_held[s_fs.r_at] = (uint8_t)!ready;
         s_fs.r_at = (s_fs.r_at + 1) % FS_RATE_N;
         if (s_fs.r_n < FS_RATE_N)
             s_fs.r_n++;
         for (i = 0; i < s_fs.r_n; i++) {
             sh += s_fs.r_shown[i];
             tk += s_fs.r_gap[i];
+            hd += s_fs.r_held[i];
         }
         s_fs.R = tk ? (double)sh / (double)tk : 1.0;
+        s_fs.held = hd;
     }
     s_fs.first_pace = 0;
     next = cad_next;
-    if (next && s_fs_auto)              /* owed a show by the next flip, as far away as this */
+    /* owed a show by the next flip, as far away as this -- but only when the
+     * presenter's rate is known: it held a flip back within the last 64 (or
+     * RECOMP_FRAME_SKIP_FORECAST=rate) */
+    if (next && s_fs_auto && (s_fs_rate_rule || s_fs.held))
         next = s_fs.credit + (double)gap * s_fs.R >= 1.0 - FS_CREDIT_EDGE;   /* a rate a
                                                     hair under the limiter's still in phase */
     s_fs.k_prev = tick;
@@ -4251,6 +4271,22 @@ void nv2a_gpu_test_present_gate(int g) { s_test_gate = g; }
 
 /* The GPU's half: 1 the last shown frame's event never completes. */
 void nv2a_gpu_test_gpu_busy(int busy) { s_test_gpu_busy = busy; }
+
+/* How many of the last 64 flips the cadence wanted shown that the presenter or
+ * the GPU held back (the forecast's rule: held == 0 forecasts a show). */
+uint32_t nv2a_gpu_test_skip_held(void) { return s_fs.held; }
+
+/* Waits until the GPU has finished the last shown frame, so that a flip is not
+ * held for "GPU not ready" (why == 2) by a race with WARP. */
+void nv2a_gpu_test_wait_gpu(void)
+{
+    if (s_present_ev && s_present_ev_issued) {
+        ID3D11DeviceContext_Flush(s_ctx);
+        while (ID3D11DeviceContext_GetData(s_ctx, (ID3D11Asynchronous *)s_present_ev,
+                                           NULL, 0, 0) != S_OK)
+            Sleep(1);
+    }
+}
 
 /* Every Present then takes ms longer (0: as it is), as one that blocks in an
  * outside limiter does -- WARP's never does. */
@@ -4812,6 +4848,10 @@ int nv2a_gpu_d3d11_install(void)
         /* As the executor's frame_skip_active: auto and a limit (L > 0); without
          * one the flip model, its waitable and the event stay off too. */
         s_fs_auto = s_be.pace && fsk && strcmp(fsk, "auto") == 0 && (lim ? atoi(lim) : 60) > 0;
+        const char *fc = getenv("RECOMP_FRAME_SKIP_FORECAST");
+        s_fs_rate_rule = fc && strcmp(fc, "rate") == 0;
+        if (s_fs_rate_rule && s_fs_auto)
+            fprintf(stderr, "[GPURAST] frame skip forecast: the presenter's rate alone (RECOMP_FRAME_SKIP_FORECAST=rate)\n");
     }
     {
         const char *rcs = getenv("RECOMP_GPU_RASTER_RC_STATS");

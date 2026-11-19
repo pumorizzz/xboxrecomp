@@ -47,7 +47,9 @@
  *   something reads it; RECOMP_GPU_RASTER_PRESENT_HZ=<n> acts out a limiter
  *   at n Hz in front of the chain; RECOMP_GPU_RASTER_FRAME_LATENCY=<1-3>
  *   (default 2) the frames the chain may hold (docs: pushbuffer-executor.md
- *   "Frame Skip").
+ *   "Frame Skip"); RECOMP_FRAME_SKIP_FORECAST=rate -- the auto forecast always
+ *   from the presenter's rate and credit (by default only while the presenter
+ *   or the GPU held a flip back within the last 64).
  * A lost device (driver reset) hands the frame back to the software
  * rasteriser at the next flip; RECOMP_GPU_RASTER_LOSE_AT=<flip> acts it out.
  * Needs RECOMP_PB_EXEC=1 to have any effect.

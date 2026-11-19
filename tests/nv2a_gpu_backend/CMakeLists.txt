@@ -106,7 +106,7 @@ target_compile_definitions(nv2a-gpu-skip-test PRIVATE NV2A_GPU_TEST_HOOKS)
 if(MSVC)
     target_compile_definitions(nv2a-gpu-skip-test PRIVATE _CRT_SECURE_NO_WARNINGS)
 endif()
-foreach(s s1 s1b s2 s3 s4 s5 s6 s7 s7b s8 s8b s9 s10 s10b s11 s12 s13 s14 s15 s16 s17 s18 s19 s19b s20 s21 s22 s22b s23 s24 s25 s25b s26 s26b s26c s27)
+foreach(s s1 s1b s2 s3 s4 s5 s6 s7 s7b s8 s8b s9 s10 s10b s11 s12 s13 s14 s15 s16 s17 s18 s19 s19b s20 s21 s22 s22b s23 s24 s25 s25b s26 s26b s26c s27 s28 s28b s29)
     add_test(NAME nv2a-gpu-skip-${s} COMMAND nv2a-gpu-skip-test ${s})
     # s11: the executor must not wait for a presenter that never gets ready.
     set_tests_properties(nv2a-gpu-skip-${s} PROPERTIES TIMEOUT 120)

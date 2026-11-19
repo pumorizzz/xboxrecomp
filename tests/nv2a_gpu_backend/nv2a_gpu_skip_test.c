@@ -94,6 +94,14 @@
  *        at times the waitable is not signalled and the show is held back as
  *        "not ready (presenter)" -- pace() never waits for it (waiting, the
  *        executor would stall at the outside limiter's rate).
+ *   s28  auto at 60, the presenter always ready, flips 1-1-2 ticks apart (the
+ *        executor late, no limiter): the presenter's rate is not known, so
+ *        every window is forecast shown -- all shown, none logged or
+ *        mispredicted. s28b: RECOMP_FRAME_SKIP_FORECAST=rate keeps the old
+ *        rule (windows logged, forecast SKIP wrong).
+ *   s29  s28 with one flip the presenter held back: held > 0 after it, and
+ *        once it is out of the last 64 flips, frames 100-149 are forecast
+ *        shown again (nothing logged or mispredicted).
  *
  * Harness as nv2a_gpu_backend_test.c; Windows only. */
 #include <windows.h>
@@ -154,6 +162,8 @@ extern uint32_t nv2a_pb_exec_test_shown(void);
 extern void nv2a_gpu_test_skip_stats(uint32_t out[16]);
 extern void nv2a_gpu_test_present_gate(int g);
 extern void nv2a_gpu_test_gpu_busy(int busy);
+extern uint32_t nv2a_gpu_test_skip_held(void);
+extern void nv2a_gpu_test_wait_gpu(void);
 extern int nv2a_gpu_test_flip_model(void);
 extern uint32_t nv2a_gpu_test_presents(void);
 extern int nv2a_gpu_test_rt_pixel(uint32_t va, uint32_t x, uint32_t y, uint32_t *argb);
@@ -1277,6 +1287,80 @@ static void s27(void)
                                                                  : 120.0) - 3.0);
 }
 
+/* s28: auto at L=60, the presenter ready at every flip, the executor late: the
+ * flips land 1-1-2 ticks apart (Carbon on the Deck, 45 flips a second with no
+ * limiter). The presenter's rate is not known -- it held nothing back -- so
+ * every window is forecast shown: all 120 flips shown, nothing logged,
+ * nothing mispredicted, nothing drawn after being logged. The old rule (R the
+ * rate of flips, 0.75; a show at a credit under one zeroes it) forecast SKIP
+ * on every third window, journalled it and replayed it at the next flip, the
+ * presenter ready (s28b, RECOMP_FRAME_SKIP_FORECAST=rate). */
+static void s28(int rate_rule)
+{
+    static const int steps[3] = { 1, 1, 2 };
+    int i, shown = 0;
+    nv2a_gpu_test_present_gate(1);
+    for (i = 1; i <= 120; i++) {
+        /* s28b: the credit starts slack, so the old rule needs a few held flips to
+         * drain it (Carbon's loading before the scene did that) */
+        nv2a_gpu_test_present_gate(!(rate_rule && i >= 5 && i <= 8));
+        nv2a_pb_exec_test_tick(steps[i % 3]);
+        frame(i);
+        nv2a_gpu_test_wait_gpu();            /* WARP done with the last shown frame */
+        if (shown_flip()) {
+            shown++;
+            check_frame(i, __LINE__);
+        }
+    }
+    printf("s28%s: shown %d of 120; logged %u, mispredicted %u/%u, drawn after being logged %u,"
+           " held %u\n", rate_rule ? "b (rate)" : "", shown, st(ST_LOGGED), st(ST_MP_SKIP),
+           st(ST_MP_SHOW), st(ST_RP_READY), nv2a_gpu_test_skip_held());
+    if (!rate_rule) {
+        CHECK(shown == 120);
+        CHECK(st(ST_LOGGED) == 0);
+        CHECK(st(ST_MP_SKIP) + st(ST_MP_SHOW) == 0);
+        CHECK(st(ST_RP_READY) == 0);
+        CHECK(nv2a_gpu_test_skip_held() == 0);
+    } else {
+        CHECK(st(ST_MP_SKIP) > 0);
+        CHECK(st(ST_LOGGED) > 0);
+    }
+}
+
+/* s29: s28 with four flips the presenter holds back (frames 10-13). The rate is
+ * known from then on -- held > 0 right after -- and for the 64 flips the
+ * credit rule forecasts; once the held flip leaves the last 64, held is 0 again
+ * and frames 100-149 are all forecast shown: nothing logged, mispredicted. */
+static void s29(void)
+{
+    static const int steps[3] = { 1, 1, 2 };
+    int i;
+    uint32_t lg0 = 0, mp0 = 0;
+    nv2a_gpu_test_present_gate(1);
+    for (i = 1; i <= 150; i++) {
+        nv2a_gpu_test_present_gate(!(i >= 10 && i <= 13));   /* four flips held: the credit drains */
+        nv2a_pb_exec_test_tick(steps[i % 3]);
+        if (i == 100) {
+            CHECK(nv2a_gpu_test_skip_held() == 0);
+            lg0 = st(ST_LOGGED);
+            mp0 = st(ST_MP_SKIP) + st(ST_MP_SHOW);
+        }
+        frame(i);
+        nv2a_gpu_test_wait_gpu();
+        if (shown_flip())
+            check_frame(i, __LINE__);
+        if (i == 10) {
+            printf("s29: after the held flip, held %u\n", nv2a_gpu_test_skip_held());
+            CHECK(nv2a_gpu_test_skip_held() > 0);
+        }
+    }
+    printf("s29: frames 100-149: logged %u, mispredicted %u, held %u\n", st(ST_LOGGED) - lg0,
+           st(ST_MP_SKIP) + st(ST_MP_SHOW) - mp0, nv2a_gpu_test_skip_held());
+    CHECK(st(ST_LOGGED) - lg0 == 0);
+    CHECK(st(ST_MP_SKIP) + st(ST_MP_SHOW) - mp0 == 0);
+    CHECK(nv2a_gpu_test_skip_held() == 0);
+}
+
 static HWND hidden_window(void)
 {
     WNDCLASSW wc;
@@ -1311,7 +1395,8 @@ int main(int argc, char **argv)
                || !strcmp(sc, "s10b") || !strcmp(sc, "s15") || !strcmp(sc, "s16")
                || !strcmp(sc, "s17") || !strcmp(sc, "s24") || !strcmp(sc, "s25b")
                || !strcmp(sc, "s26") || !strcmp(sc, "s26b")
-               || !strcmp(sc, "s26c") || !strcmp(sc, "s27")) {
+               || !strcmp(sc, "s26c") || !strcmp(sc, "s27") || !strcmp(sc, "s28")
+               || !strcmp(sc, "s28b") || !strcmp(sc, "s29")) {
         _putenv("RECOMP_FPS_LIMIT=60");
         _putenv("RECOMP_FRAME_SKIP=auto");
         s_hwnd = hidden_window();
@@ -1332,6 +1417,8 @@ int main(int argc, char **argv)
         _putenv("S10_AUTO=1");
     if (!strcmp(sc, "s17") || !strcmp(sc, "s27"))
         _putenv("RECOMP_GPU_RASTER_PRESENT_HZ=20");
+    if (!strcmp(sc, "s28b"))
+        _putenv("RECOMP_FRAME_SKIP_FORECAST=rate");
     if (!strcmp(sc, "s24"))                  /* a chain of one frame: back to back, its */
         _putenv("RECOMP_GPU_RASTER_FRAME_LATENCY=1");   /* waitable is not signalled yet */
     if (!nv2a_gpu_d3d11_install()) {
@@ -1377,6 +1464,9 @@ int main(int argc, char **argv)
     else if (!strcmp(sc, "s26b")) s26(30);
     else if (!strcmp(sc, "s26c")) s26c();
     else if (!strcmp(sc, "s27")) { nv2a_gpu_test_present_gate(1); s27(); }
+    else if (!strcmp(sc, "s28")) s28(0);
+    else if (!strcmp(sc, "s28b")) s28(1);
+    else if (!strcmp(sc, "s29")) s29();
     else { printf("unknown scenario %s\n", sc); return 2; }
 
     printf("nv2a_gpu_skip %s: %s\n", sc, s_fail ? "FAILED" : "OK");
