@@ -431,7 +431,8 @@ Two more steps took the readback out of the frame altogether:
   on the executor X of Y; batches by vertices run (batches/runs): <=32 ... >512;
   backend syncs a flip: N (would end the epoch: semaphore, NOP 5, other class,
   reports, flip/notify; order only: M; NOP params 0/5/other), scan ends a flip
-  K (without a semaphore or marker: Z)`. The work is the time in scans (QPC)
+  K (without a semaphore or marker: Z); off the clip rectangle a flip: A draws
+  (B indices) not sent, C kept for another target`. The work is the time in scans (QPC)
   minus the flip's own wait, so it compares across frame limits and machines;
   `at` is seconds since the process started, to line a window up with a log's
   other marks. The line after `[GPURAST]`, `[GPURAST] epochs N (methods, scan
@@ -626,8 +627,11 @@ idle under the back end. A vertex's run reads only its attributes, the decoded
 program and the constants, so the vertices a batch runs are now shared out
 over several threads (`RECOMP_VSH_THREADS`, default half the logical
 processors): the executor marks which positions run and which reuse another's
-result, the runs go in chunks to the executor and its helpers, then the
-repeats are copied. Each helper takes the executor's MXCSR, so the results
+result, the runs go in chunks to the executor and its helpers; the triangles
+then read a repeated position through `s_xsrc` (`xf_at`), no 116-byte copy for
+each index (~42 thousand a heavy Carbon frame, ~1 ms of the Deck imitation;
+the sequential branch, one thread or constants written, still copies and is the
+reference of `tests/nv2a_vsh_threads`). Each helper takes the executor's MXCSR, so the results
 are the same bit for bit (`tests/nv2a_vsh_threads`, flush-to-zero included).
 A program that writes constants (CXT_WRITE_EN) still runs its vertices one by
 one, in order, and a batch with `RECOMP_VSH_MIN_PARALLEL` (default 64) or fewer
@@ -662,6 +666,48 @@ On a Steam Deck (Proton, the whole Tutorial of Fallout: BoS): executor work
 9.0 ms a flip (p90 12.4, the busiest window 13.6) against ~15.8 before, 10 s
 windows below 58 fps 25 of 55 -> 1 of 55; the helpers 34-36 % busy each.
 
+**Draws off the clip rectangle.** Neither rasteriser can write a pixel
+outside `SET_SURFACE_CLIP_*` (`RS.clip_*`, in real, anti-aliased pixels): the
+software one's box, the back end's scissor; the executor does not model
+`SET_WINDOW_CLIP_*` or a guard band, and on hardware a window clip only
+narrows the rectangle. A Carbon camera pull-back draws about 21 % of its
+indices as triangles lying wholly past one side of it, and the back end still
+took them (a draw call, 116-byte corners converted and copied). A triangle
+batch whose vertices all lie past the same side (one pixel of slack left and
+top, for the back end's dirty box), in front of the near planes (so the
+vertices are the triangles' own, not clipped copies), is not sent
+(`xf_batch_off_clip`; points are kept, they can reach in; NaN has no side).
+It is not sent only when the back end's last call was an XF draw to the same
+colour surface and depth buffer: both target caches then already hold them as
+the most recent, so skipping the call moves no LRU order, makes no target
+switch (`rt_taken`), frees and grows no target and evicts no depth. What is
+put off until the next reader is what an empty batch or a skipped frame
+already puts off (`rt_check`, texture resolves and hashes of the epoch, the
+source target's `rt_as_texture`, the writeback before a decode, the frame
+skip's journal); `note_drawn` is still called when the batch would have had a
+triangle with an area, so the flip shows the same surface. The picture, depth,
+stencil, zpass counts and guest RAM are bit for bit those of the draw
+(`tests/nv2a_near_clip` o1-o16 on a fake back end; `tests/nv2a_gpu_backend`
+`nv2a-gpu-offclip`, `-scaled`: pixels, depth/stencil and written-back RAM equal
+with and without, four draws fewer); only the diagnostic counters change. With
+a back end that also shadows (`compare`) the software path draws the batch and
+the GPU does not get it. `RECOMP_XF_OFFCLIP=0` turns it off. On the Deck
+imitation in Carbon (the Matron talking to the Mayor): ~29 draws (~21-22
+thousand indices) a flip not sent, 1.3 kept for another target (4 %); the
+pull-back ~11, Ruby ~5, Jesse ~2.6. Guards in the game: `dropped as taken by
+the title`, `writebacks for: ... dropped targets` and `EPOCH_VERIFY` stale all
+0; the compare rows are the same as with it off (p90 ~1.8 %, the same as the
+old build's).
+
+On the Deck imitation (4 vertex threads, the affinity of a 4C/8T machine) the
+three changes for Carbon's camera -- frame skip's forecast (below), the
+positions read through `s_xsrc`, the draws off the clip rectangle -- took the
+Matron talking to the Mayor from 21-23 flips in 0.5 s (35-45 fps) and 16.5-17.1
+ms of executor work a flip to 29.6-30.9 flips and 15.5 ms; with 6 vertex
+threads (`RECOMP_VSH_THREADS=6`, what the port's Steam Deck kit sets in
+`fobos.ini`) 31.5-31.8 flips (60 fps) and 13.5-13.7 ms, with 8: 12.8 ms; on
+the whole PC, no imitation, 13.17 -> 12.11 ms.
+
 **Compare and far-reaching triangles.** The executor clips at the near plane
 at w = 1e-3 and hands over screen positions, so a triangle that crosses the
 near plane can have a vertex millions of pixels away. The software rasteriser's
@@ -682,7 +728,9 @@ frames Carbon compares at 0.00–0.02%.
 | `RECOMP_PB_EXEC` | execute it |
 | `RECOMP_PB_WALK=dma` | walk the pushbuffer like the DMA engine (JUMPs, wraps, GET per command, the `0x0310` latch) instead of scanning each submitted segment; see [The DMA Walk Is Opt-In](#the-dma-walk-is-opt-in); when the title registered the fence event (`xbox_Nv2aFenceWakeEvent`), kickoffs are answered by a thread of their own and the fence event is set only by `NO_OPERATION 5` (plus the 2 s heartbeat while `DMA_PUT` stands) |
 | `RECOMP_PB_EXEC_VERBOSE` | per-batch trace |
-| `RECOMP_VSH_THREADS=<n>` | threads that run a batch's vertex programs, the executor included (default half the logical processors, at most 16); `1` runs every vertex on the executor thread |
+| `RECOMP_VSH_THREADS=<n>` | threads that run a batch's vertex programs, the executor included (default half the logical processors, at most 16; the port's Steam Deck kit sets 6 in its `fobos.ini`); `1` runs every vertex on the executor thread |
+| `RECOMP_XF_OFFCLIP=0` | a triangle batch wholly off the surface's clip rectangle is handed to the back end after all (default: not, when its last call was an XF draw to the same colour surface and depth buffer; see "Draws off the clip rectangle") |
+| `RECOMP_FRAME_SKIP_FORECAST=rate` | `RECOMP_FRAME_SKIP=auto`: the forecast of the next window always from the presenter's rate and credit, as before (default: only while the presenter or the GPU held a flip back within the last 64) |
 | `RECOMP_VSH_MIN_PARALLEL=<n>` | a batch with more than `n` unique vertices to run is shared out over the threads, a smaller one stays on the executor (default 64; `256` is the old cut-off) |
 | `RECOMP_GPU_RASTER_EPOCH=method` | the D3D11 back end ends an epoch at every executor method that drains the pipeline, as before the epoch rule (see "Epochs"); unset: only where the title can see the GPU's progress |
 | `RECOMP_GPU_RASTER_EPOCH_VERIFY=1` | diagnostics: the back end looks again at guest RAM it trusts within an epoch and counts a texture, a clean target or a dirty target that changed (`stale textures / targets / taken` in `[GPURAST] epochs`); it changes nothing. Unset: off |
@@ -769,7 +817,18 @@ presenter as a rate (shows a tick, 0.75 under a limit of 45) and a credit in its
 phase: a tick accrues the rate, a show spends one, a flip held back says the
 credit is just short of one; the next window is expected shown when the credit
 reaches one by its flip. (An average of the interval between shows swung with
-45's 1-1-2 and had shown windows logged and drawn late.) A frame that is only in
+45's 1-1-2 and had shown windows logged and drawn late.) The rate is the
+presenter's only while it holds flips back: when the executor itself is late
+(flips 1-1-2 ticks apart on a Deck, the presenter ready at each) the rate is
+that of the flips, 0.6-0.75, and a show at a credit under one zeroes the
+credit, so the forecast said "not shown" every cycle, the window was
+journalled and the next flip, the presenter ready, replayed it (Carbon, the
+Matron talking to the Mayor, 10 s: logged 23754 ops, 2.5 GB, replayed =
+mispredicted 139, skipped 0). So the credit forecasts only if the presenter or
+the GPU held a flip back within the last 64 (`s_fs.held`); with none the next
+window is shown as the cadence wants (`RECOMP_FRAME_SKIP_FORECAST=rate`: the
+old rule always; tests `nv2a-gpu-skip-s28`, `-s28b`, `-s29`). Under an outside
+limiter and an uneven executor (held > 0) the old rule stays. A frame that is only in
 guest RAM (a movie the CPU drew) goes up into a texture and through the same
 shader, as GDI cannot draw into a flip-model window. Without the flip model
 or the waitable `auto` falls back to the cadence on the old chain. Frame skip
