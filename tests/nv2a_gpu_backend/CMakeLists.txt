@@ -209,3 +209,24 @@ add_test(NAME nv2a-gpu-rckey-keyfile
         -DHLSL=${CMAKE_CURRENT_SOURCE_DIR}/../../src/d3d/nv2a_gpu_shaders.hlsl
         -DDIR=${CMAKE_CURRENT_BINARY_DIR}/rckey_keyfile
         -P ${CMAKE_CURRENT_SOURCE_DIR}/rckey_shaderc_check.cmake)
+
+# Draws off the clip rectangle (RECOMP_XF_OFFCLIP): not sent to the back end, and the
+# pixels, depth, stencil and written-back guest RAM are the same bit for bit; at 1x and
+# at 3x3 with 4x MSAA.
+add_executable(nv2a-gpu-offclip-test nv2a_gpu_offclip_test.c
+    ../../src/kernel/nv2a_pb_exec.c
+    ../../src/kernel/nv2a_vsh_interp.c
+    ../../src/kernel/nv2a_combiner.c
+    ../../src/d3d/nv2a_gpu_d3d11.c
+    ../../src/d3d/nv2a_gpu_prof.c)
+target_include_directories(nv2a-gpu-offclip-test PRIVATE ../../src/kernel ../../src)
+target_link_libraries(nv2a-gpu-offclip-test PRIVATE d3d11 dxgi dxguid d3dcompiler user32)
+target_compile_definitions(nv2a-gpu-offclip-test PRIVATE NV2A_GPU_TEST_HOOKS)
+nv2a_gpu_shaders(nv2a-gpu-offclip-test)
+if(MSVC)
+    target_compile_definitions(nv2a-gpu-offclip-test PRIVATE _CRT_SECURE_NO_WARNINGS)
+endif()
+add_test(NAME nv2a-gpu-offclip COMMAND nv2a-gpu-offclip-test)
+add_test(NAME nv2a-gpu-offclip-scaled COMMAND nv2a-gpu-offclip-test)
+set_tests_properties(nv2a-gpu-offclip-scaled PROPERTIES
+    ENVIRONMENT "RECOMP_GPU_RASTER_SCALE=3;RECOMP_GPU_RASTER_MSAA=4")

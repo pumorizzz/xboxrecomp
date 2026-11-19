@@ -354,6 +354,7 @@ static struct {
     uint32_t scan_notell;               /* scan ends after no semaphore and no marker */
     /* Where program-path triangles go, so "nothing drew" has a reason. */
     uint32_t xf_degenerate, xf_offscreen, xf_drawn;
+    uint32_t offclip_draws, offclip_idx, offclip_kept;   /* batches off the clip rectangle */
     uint64_t xf_depth_fail, xf_pixels;
     float xf_min[3], xf_max[3];
     uint32_t xf_fmt[16];  /* attribute formats seen: type | size<<4 | slot<<8 */
@@ -813,9 +814,16 @@ static void surface_apply_clip(void)
 
 static const Nv2aBackend *s_backend;
 
+/* What the last call into the back end was, when it was an XF draw: its
+ * colour surface and depth buffer (see raster_batch_program, "off the clip
+ * rectangle"). Any other call (a clear, a screen-space draw) or a new back end
+ * forgets it. */
+static struct { int valid; Nv2aSurface surf; uint32_t zeta_va; } s_bk_last;
+
 void nv2a_backend_register(const Nv2aBackend *backend)
 {
     s_backend = backend;
+    s_bk_last.valid = 0;
 }
 
 static int backend_draws(void)
@@ -1023,6 +1031,7 @@ static void clear_surface(uint32_t param)
         current_render_state(&rs);
         s_backend->clear(&surf, &rs, param, s_gpu.clear_color,
                          s_gpu.zstencil_clear);
+        s_bk_last.valid = 0;
         if (!backend_shadow()) {
             s_gpu.clears++;
             if (!(param & NV097_CLEAR_COLOR_MASK))
@@ -2233,6 +2242,13 @@ static void backend_flush(int textured, uint32_t kind)
             batch.stage_valid |= 1u << st;
     }
     s_backend->draw(&surf, &batch);
+    if (kind == NV2A_BATCH_XF) {
+        s_bk_last.valid = 1;
+        s_bk_last.surf = surf;
+        s_bk_last.zeta_va = rs.zeta_va;
+    } else {
+        s_bk_last.valid = 0;
+    }
     s_gpu.tris_drawn += s_bcount / 3;
     s_bcount = 0;
     note_drawn();
@@ -3019,6 +3035,10 @@ uint32_t nv2a_pb_exec_xb_hits(void) { return s_xb_hits; }
  * polygon offset, so the copy is not offset again. */
 static int s_in_offset;
 
+/* The batch is off the clip rectangle and the back end only compares: the
+ * software path alone draws it (raster_batch_program). */
+static int s_xf_off;
+
 static void raster_xf_triangle(const Nv2aVshOutput *va, const Nv2aVshOutput *vb,
                                const Nv2aVshOutput *vc)
 {
@@ -3068,7 +3088,7 @@ static void raster_xf_triangle(const Nv2aVshOutput *va, const Nv2aVshOutput *vb,
             return;
         }
     }
-    if (backend_draws()) {                     /* a back end rasterises */
+    if (backend_draws() && !s_xf_off) {        /* a back end rasterises */
         Nv2aVertex *o = backend_slot();
         if (o) {
             int j;
@@ -3638,14 +3658,130 @@ static void raster_points(uint32_t n)
     }
 }
 
+/* ---- Draws off the clip rectangle --------------------------------------
+ * The executor does not model SET_WINDOW_CLIP_* or the viewport's guard band:
+ * what a draw can reach is SET_SURFACE_CLIP_* (RS.clip_*, in real, anti-aliased
+ * pixels) on both paths -- the software rasteriser's box (T.min/max) and the
+ * back end's scissor. A batch whose vertices all lie past one side of it, in
+ * front of the near planes, draws no pixel, writes no depth or stencil and
+ * counts no zpass, so the back end does not get it (RECOMP_XF_OFFCLIP=0: it
+ * does). On the hardware a window clip only narrows the rectangle, so the rule
+ * is conservative. A Carbon camera pull-back has ~21% of its indices there. */
+static int s_offclip = -1;
+
+static int offclip_on(void)
+{
+    if (s_offclip < 0) {
+        const char *e = getenv("RECOMP_XF_OFFCLIP");
+        s_offclip = !(e && strcmp(e, "0") == 0);
+    }
+    return s_offclip;
+}
+
+/* For tests: -1 reads RECOMP_XF_OFFCLIP again. */
+void nv2a_pb_exec_set_offclip(int on)
+{
+    s_offclip = on < 0 ? -1 : on != 0;
+}
+
+/* For tests: batches not sent to the back end, their indices, batches kept
+ * because the previous back end call was another target's. */
+void nv2a_pb_exec_offclip_stats(uint32_t out[3])
+{
+    out[0] = s_gpu.offclip_draws;
+    out[1] = s_gpu.offclip_idx;
+    out[2] = s_gpu.offclip_kept;
+}
+
+/* 1 if every vertex the batch runs (runs[k] positions, or the first nruns when
+ * runs is NULL) is in front of the near planes (so the vertices are the
+ * triangles' own, no clipped copies) and all lie past the same side of the
+ * clip rectangle. One pixel of slack on the left and top: the back end's dirty
+ * box is ceilf(max) + 1 (empty here, rt_grow changes nothing); the right and
+ * bottom edge is exclusive. NaN sets no bit: kept. */
+static int xf_batch_off_clip(const uint32_t *runs, uint32_t nruns)
+{
+    float x0 = (float)RS.clip_x - 1.0f, x1 = (float)(RS.clip_x + RS.clip_w);
+    float y0 = (float)RS.clip_y - 1.0f, y1 = (float)(RS.clip_y + RS.clip_h);
+    int zplane = RS.zclip_on && s_xf_k[2] != 0.0f;
+    uint32_t side = 0xF, k;
+
+    for (k = 0; k < nruns; k++) {
+        const float *p = s_xf[runs ? runs[k] : k].pos;
+        uint32_t f = 0;
+        if (!(p[3] > NV_CLIP_W) || (zplane && p[2] < RS.zclip_min))
+            return 0;                    /* would be clipped: the copies are not these vertices */
+        if (p[0] < x0) f |= 1; else if (p[0] >= x1) f |= 2;
+        if (p[1] < y0) f |= 4; else if (p[1] >= y1) f |= 8;
+        if (!(side &= f))
+            return 0;                    /* NaN: no bit, kept */
+    }
+    return nruns > 0;
+}
+
+static int xf_tri_drawn(const Nv2aVshOutput *va, const Nv2aVshOutput *vb,
+                        const Nv2aVshOutput *vc)
+{
+    const float *a = va->pos, *b = vb->pos, *c = vc->pos;
+    float area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+    return area != 0.0f && area == area;     /* as raster_xf_triangle */
+}
+
+/* Whether the batch, drawn, would have handed the back end a triangle:
+ * note_drawn then picks the surface the flip shows. Degenerate triangles are
+ * not handed over. */
+static int xf_batch_any_tri(uint32_t n)
+{
+    uint32_t bpp = surface_bpp(), i;
+
+    if (bpp != 4 && bpp != 2)
+        return 0;
+    switch (s_gpu.prim) {
+    case NV_PRIM_TRIANGLES:
+        for (i = 0; i + 2 < n; i += 3)
+            if (xf_tri_drawn(xf_at(i), xf_at(i+1), xf_at(i+2)))
+                return 1;
+        break;
+    case NV_PRIM_TRIANGLE_STRIP:
+        for (i = 0; i + 2 < n; i++)
+            if (xf_tri_drawn(xf_at(i), xf_at(i+1), xf_at(i+2)))
+                return 1;
+        break;
+    case NV_PRIM_TRIANGLE_FAN:
+    case NV_PRIM_POLYGON:
+        for (i = 1; i + 1 < n; i++)
+            if (xf_tri_drawn(xf_at(0), xf_at(i), xf_at(i+1)))
+                return 1;
+        break;
+    case NV_PRIM_QUADS:
+        for (i = 0; i + 3 < n; i += 4)
+            if (xf_tri_drawn(xf_at(i), xf_at(i+1), xf_at(i+2))
+                || xf_tri_drawn(xf_at(i), xf_at(i+2), xf_at(i+3)))
+                return 1;
+        break;
+    case NV_PRIM_QUAD_STRIP:
+        for (i = 0; i + 3 < n; i += 2)
+            if (xf_tri_drawn(xf_at(i), xf_at(i+1), xf_at(i+3))
+                || xf_tri_drawn(xf_at(i), xf_at(i+3), xf_at(i+2)))
+                return 1;
+        break;
+    default:
+        break;
+    }
+    return 0;
+}
+
 static void raster_batch_program(void)
 {
     uint32_t i, n = s_gpu.idx_count;
+    const uint32_t *xf_runs = NULL;                /* the positions that ran, or all */
+    uint32_t xf_nruns = n;
 
     RS.zclip_min = reg_f(0x0394);                  /* SET_CLIP_MIN */
     RS.zclip_max = reg_f(0x0398);                  /* SET_CLIP_MAX */
     RS.zclip_on = RS.zclip_max > RS.zclip_min;
     s_xf_mapped = 0;
+    s_xf_off = 0;
 
     if (!s_xf &&!(s_xf = (Nv2aVshOutput *)calloc(NV_MAX_INDICES, sizeof *s_xf)))
         return;
@@ -3704,6 +3840,8 @@ static void raster_batch_program(void)
                 return;                                /* no program loaded */
             }
             s_xf_mapped = 1;
+            xf_runs = s_xu;
+            xf_nruns = nu;
             goto transformed;
         }
         for (i = 0; i < n; i++) {
@@ -3826,6 +3964,39 @@ transformed:
     if (RS.texs[0].valid)
         note_texture_use();
 
+    /* A batch wholly off the clip rectangle (see "Draws off the clip
+     * rectangle") is not sent when the back end's last call was an XF draw to
+     * this same colour surface and depth buffer: then both caches (targets and
+     * depth) already have them as the most recent, so skipping the call changes
+     * no LRU order, makes no target switch (rt_taken), frees and grows no
+     * target and evicts no depth. Kept as they are: the caches, the dirty box
+     * (empty either way), pixels, depth, stencil, zpass, note_drawn (below, for
+     * a batch that would have had a triangle), the order of the other back
+     * end calls. Put off until the next reader, as for an empty batch or a
+     * skipped frame: rt_check / tex_resolve / the epoch's hashes, the
+     * source target's rt_as_texture, the writeback before a decode, the frame
+     * skip's journal. Changed: only the diagnostic counters (draws, rasterised
+     * triangles, GPROF, RC_STATS, PSCHECK). */
+    if (backend_draws() && offclip_on() && s_gpu.prim >= NV_PRIM_TRIANGLES
+        && s_gpu.prim <= NV_PRIM_POLYGON && xf_batch_off_clip(xf_runs, xf_nruns)) {
+        Nv2aSurface cur;
+        uint32_t zva = s_gpu.zeta_offset ? dma_resolve(s_gpu.zeta_offset) : 0;
+        current_surface(&cur);
+        if (s_bk_last.valid && zva == s_bk_last.zeta_va
+            && memcmp(&cur, &s_bk_last.surf, sizeof cur) == 0) {
+            s_gpu.offclip_draws++;
+            s_gpu.offclip_idx += n;
+            if (xf_batch_any_tri(n))
+                note_drawn();
+            if (!backend_shadow()) {     /* the GPU path: nothing to rasterise */
+                s_xb_on = 0;
+                return;
+            }
+            s_xf_off = 1;                /* compare: software draws it, the GPU does not get it */
+        } else {
+            s_gpu.offclip_kept++;
+        }
+    }
     if (backend_draws())
         backend_begin(!s_xf_no_tex, NV2A_BATCH_XF);
     switch (s_gpu.prim) {
@@ -3865,6 +4036,7 @@ transformed:
     if (backend_draws())
         backend_flush(!s_xf_no_tex, NV2A_BATCH_XF);
     s_xb_on = 0;
+    s_xf_off = 0;
 }
 
 static void raster_batch(void)
@@ -5499,6 +5671,7 @@ void nv2a_pb_exec_report(void)
          * process started, to line a window up with a log's other marks. */
         static uint64_t l_qpc, l_work, l_wait;
         static uint32_t l_flips, l_vexec, l_vrun, l_ball, l_order, l_scan, l_notell;
+        static uint32_t l_ocd, l_oci, l_ock;
         static uint32_t l_nb[6], l_nr[6], l_tell[5], l_nop[3];
         LARGE_INTEGER fq, nq;
         uint32_t fl = s_gpu.flips - l_flips;
@@ -5530,7 +5703,9 @@ void nv2a_pb_exec_report(void)
                             " backend syncs a flip: %.1f (would end the epoch: semaphore %.1f, NOP 5 %.1f,"
                             " other class %.1f, reports %.1f, flip/notify %.1f; order only: %.1f;"
                             " NOP params 0/5/other %u/%u/%u), scan ends a flip %.1f"
-                            " (without a semaphore or marker: %u)\n",
+                            " (without a semaphore or marker: %u);"
+                            " off the clip rectangle a flip: %.1f draws (%.1f indices) not sent,"
+                            " %.1f kept for another target\n",
                     work * ms_tick / f, span > 0 ? 100.0 * (double)work / span : 0.0,
                     (s_gpu.wait_qpc - l_wait) * ms_tick / f,
                     at_s, fl,
@@ -5548,7 +5723,9 @@ void nv2a_pb_exec_report(void)
                     (s_gpu.bsync_order - l_order) / f,
                     s_gpu.nop_param[0] - l_nop[0], s_gpu.nop_param[1] - l_nop[1],
                     s_gpu.nop_param[2] - l_nop[2], (s_gpu.scan_ends - l_scan) / f,
-                    s_gpu.scan_notell - l_notell);
+                    s_gpu.scan_notell - l_notell,
+                    (s_gpu.offclip_draws - l_ocd) / f, (s_gpu.offclip_idx - l_oci) / f,
+                    (s_gpu.offclip_kept - l_ock) / f);
         }
         l_qpc = (uint64_t)nq.QuadPart;
         l_work = s_gpu.work_qpc;
@@ -5560,6 +5737,9 @@ void nv2a_pb_exec_report(void)
         l_order = s_gpu.bsync_order;
         l_scan = s_gpu.scan_ends;
         l_notell = s_gpu.scan_notell;
+        l_ocd = s_gpu.offclip_draws;
+        l_oci = s_gpu.offclip_idx;
+        l_ock = s_gpu.offclip_kept;
         for (b = 0; b < 6; b++) {
             l_nb[b] = s_gpu.nu_batches[b];
             l_nr[b] = s_gpu.nu_runs[b];
