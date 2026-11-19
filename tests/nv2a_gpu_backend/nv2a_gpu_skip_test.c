@@ -97,8 +97,9 @@
  *   s28  auto at 60, the presenter always ready, flips 1-1-2 ticks apart (the
  *        executor late, no limiter): the presenter's rate is not known, so
  *        every window is forecast shown -- all shown, none logged or
- *        mispredicted. s28b: RECOMP_FRAME_SKIP_FORECAST=rate keeps the old
- *        rule (windows logged, forecast SKIP wrong).
+ *        mispredicted. s28b: s29 with RECOMP_FRAME_SKIP_FORECAST=rate: the old
+ *        rule stays on after held is 0 again (frames 100-149 log and
+ *        mispredict windows), so the switch is read.
  *   s30  L=30, a read of T that lies wholly off the clip rectangle still counts
  *        as a read: frame 8 sees frame 7's T, not the last shown frame's.
  *   s29  s28 with four flips the presenter held back (10-13): held > 0 after, and
@@ -1299,15 +1300,12 @@ static void s27(void)
  * rate of flips, 0.75; a show at a credit under one zeroes it) forecast SKIP
  * on every third window, journalled it and replayed it at the next flip, the
  * presenter ready (s28b, RECOMP_FRAME_SKIP_FORECAST=rate). */
-static void s28(int rate_rule)
+static void s28(void)
 {
     static const int steps[3] = { 1, 1, 2 };
     int i, shown = 0;
     nv2a_gpu_test_present_gate(1);
     for (i = 1; i <= 120; i++) {
-        /* s28b: the credit starts slack, so the old rule needs a few held flips to
-         * drain it (Carbon's loading before the scene did that) */
-        nv2a_gpu_test_present_gate(!(rate_rule && i >= 5 && i <= 8));
         nv2a_pb_exec_test_tick(steps[i % 3]);
         frame(i);
         nv2a_gpu_test_wait_gpu();            /* WARP done with the last shown frame */
@@ -1316,26 +1314,25 @@ static void s28(int rate_rule)
             check_frame(i, __LINE__);
         }
     }
-    printf("s28%s: shown %d of 120; logged %u, mispredicted %u/%u, drawn after being logged %u,"
-           " held %u\n", rate_rule ? "b (rate)" : "", shown, st(ST_LOGGED), st(ST_MP_SKIP),
+    printf("s28: shown %d of 120; logged %u, mispredicted %u/%u, drawn after being logged %u,"
+           " held %u\n", shown, st(ST_LOGGED), st(ST_MP_SKIP),
            st(ST_MP_SHOW), st(ST_RP_READY), nv2a_gpu_test_skip_held());
-    if (!rate_rule) {
-        CHECK(shown == 120);
-        CHECK(st(ST_LOGGED) == 0);
-        CHECK(st(ST_MP_SKIP) + st(ST_MP_SHOW) == 0);
-        CHECK(st(ST_RP_READY) == 0);
-        CHECK(nv2a_gpu_test_skip_held() == 0);
-    } else {
-        CHECK(st(ST_MP_SKIP) > 0);
-        CHECK(st(ST_LOGGED) > 0);
-    }
+    CHECK(shown == 120);
+    CHECK(st(ST_LOGGED) == 0);
+    CHECK(st(ST_MP_SKIP) + st(ST_MP_SHOW) == 0);
+    CHECK(st(ST_RP_READY) == 0);
+    CHECK(nv2a_gpu_test_skip_held() == 0);
 }
 
 /* s29: s28 with four flips the presenter holds back (frames 10-13). The rate is
  * known from then on -- held > 0 right after -- and for the 64 flips the
  * credit rule forecasts; once the held flip leaves the last 64, held is 0 again
- * and frames 100-149 are all forecast shown: nothing logged, mispredicted. */
-static void s29(void)
+ * and frames 100-149 are all forecast shown: nothing logged, mispredicted.
+ * s28b is the same with RECOMP_FRAME_SKIP_FORECAST=rate (rate_rule): the old
+ * rule stays on although held is 0 again, and frames 100-149 journal and
+ * replay windows (logged 85, mispredicted 17 when it was run) -- what tells the
+ * switch is read. */
+static void s29(int rate_rule)
 {
     static const int steps[3] = { 1, 1, 2 };
     int i;
@@ -1358,10 +1355,15 @@ static void s29(void)
             CHECK(nv2a_gpu_test_skip_held() > 0);
         }
     }
-    printf("s29: frames 100-149: logged %u, mispredicted %u, held %u\n", st(ST_LOGGED) - lg0,
-           st(ST_MP_SKIP) + st(ST_MP_SHOW) - mp0, nv2a_gpu_test_skip_held());
-    CHECK(st(ST_LOGGED) - lg0 == 0);
-    CHECK(st(ST_MP_SKIP) + st(ST_MP_SHOW) - mp0 == 0);
+    printf("%s: frames 100-149: logged %u, mispredicted %u, held %u\n", rate_rule ? "s28b" : "s29",
+           st(ST_LOGGED) - lg0, st(ST_MP_SKIP) + st(ST_MP_SHOW) - mp0, nv2a_gpu_test_skip_held());
+    if (rate_rule) {
+        CHECK(st(ST_LOGGED) - lg0 > 0);
+        CHECK(st(ST_MP_SKIP) + st(ST_MP_SHOW) - mp0 > 0);
+    } else {
+        CHECK(st(ST_LOGGED) - lg0 == 0);
+        CHECK(st(ST_MP_SKIP) + st(ST_MP_SHOW) - mp0 == 0);
+    }
     CHECK(nv2a_gpu_test_skip_held() == 0);
 }
 
@@ -1507,9 +1509,9 @@ int main(int argc, char **argv)
     else if (!strcmp(sc, "s26b")) s26(30);
     else if (!strcmp(sc, "s26c")) s26c();
     else if (!strcmp(sc, "s27")) { nv2a_gpu_test_present_gate(1); s27(); }
-    else if (!strcmp(sc, "s28")) s28(0);
-    else if (!strcmp(sc, "s28b")) s28(1);
-    else if (!strcmp(sc, "s29")) s29();
+    else if (!strcmp(sc, "s28")) s28();
+    else if (!strcmp(sc, "s28b")) s29(1);
+    else if (!strcmp(sc, "s29")) s29(0);
     else if (!strcmp(sc, "s30")) s30();
     else { printf("unknown scenario %s\n", sc); return 2; }
 
