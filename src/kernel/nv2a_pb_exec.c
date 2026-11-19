@@ -2106,6 +2106,10 @@ static uint32_t s_bflush_kind;
 
 static void backend_flush(int textured, uint32_t kind);
 
+/* 1 while an XF batch off the clip rectangle is handed to the back end with
+ * no vertices (backend_flush sends the call although s_bcount is 0). */
+static int s_bk_send_empty;
+
 static void backend_begin(int textured, uint32_t kind)
 {
     s_bflush_textured = textured;
@@ -2208,9 +2212,9 @@ static void backend_flush(int textured, uint32_t kind)
     Nv2aRenderState rs;
     Nv2aTexture tex;
     Nv2aBatch batch;
-    int st;
+    int st, empty = s_bcount == 0;
 
-    if (!s_bcount)
+    if (empty && !s_bk_send_empty)
         return;
     current_surface(&surf);
     current_render_state(&rs);
@@ -2251,7 +2255,8 @@ static void backend_flush(int textured, uint32_t kind)
     }
     s_gpu.tris_drawn += s_bcount / 3;
     s_bcount = 0;
-    note_drawn();
+    if (!empty)
+        note_drawn();
 }
 
 /* One triangle by vertex index: gather position and, if the batch has one,
@@ -3783,7 +3788,7 @@ static void raster_batch_program(void)
     s_xf_mapped = 0;
     s_xf_off = 0;
 
-    if (!s_xf &&!(s_xf = (Nv2aVshOutput *)calloc(NV_MAX_INDICES, sizeof *s_xf)))
+    if (!s_xf && !(s_xf = (Nv2aVshOutput *)calloc(NV_MAX_INDICES, sizeof *s_xf)))
         return;
     if (!s_xu && !(s_xu = (uint32_t *)calloc(NV_MAX_INDICES, sizeof *s_xu)))
         return;
@@ -3812,7 +3817,7 @@ static void raster_batch_program(void)
              * positions run and which take another's result, then the runs;
              * the triangles read a repeated position through s_xsrc (xf_at)
              * instead of a 116-byte copy for each index (~42 thousand a heavy
-             * Carbon frame, ~1 ms of the Deck imitation). */
+             * Carbon frame, 0.3-0.6 ms of the Deck imitation). */
             uint32_t nu = 0;
 
             for (i = 0; i < n; i++) {
@@ -3972,10 +3977,15 @@ transformed:
      * target and evicts no depth. Kept as they are: the caches, the dirty box
      * (empty either way), pixels, depth, stencil, zpass, note_drawn (below, for
      * a batch that would have had a triangle), the order of the other back
-     * end calls. Put off until the next reader, as for an empty batch or a
-     * skipped frame: rt_check / tex_resolve / the epoch's hashes, the
-     * source target's rt_as_texture, the writeback before a decode, the frame
-     * skip's journal. Changed: only the diagnostic counters (draws, rasterised
+     * end calls. The back end still gets the call, with no vertices (count 0):
+     * what the draw reads -- its textures, the target it blends into, the
+     * depth it tests -- is what frame skip's tracking (gpu_draw: fs_track_draw,
+     * fs_log_draw) marks as read, and a window that did not see the read would
+     * call the target self-contained and drop its work (exec_draw leaves at
+     * count < 3 before rt_acquire, so no cache moves). Put off until the next
+     * reader, as for an empty batch: rt_check / tex_resolve / the epoch's
+     * hashes, the source target's rt_as_texture, the writeback before a
+     * decode. Changed: only the diagnostic counters (draws, rasterised
      * triangles, GPROF, RC_STATS, PSCHECK). */
     if (backend_draws() && offclip_on() && s_gpu.prim >= NV_PRIM_TRIANGLES
         && s_gpu.prim <= NV_PRIM_POLYGON && xf_batch_off_clip(xf_runs, xf_nruns)) {
@@ -3989,6 +3999,10 @@ transformed:
             if (xf_batch_any_tri(n))
                 note_drawn();
             if (!backend_shadow()) {     /* the GPU path: nothing to rasterise */
+                backend_begin(!s_xf_no_tex, NV2A_BATCH_XF);
+                s_bk_send_empty = 1;
+                backend_flush(!s_xf_no_tex, NV2A_BATCH_XF);
+                s_bk_send_empty = 0;
                 s_xb_on = 0;
                 return;
             }

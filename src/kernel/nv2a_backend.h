@@ -118,7 +118,9 @@ typedef struct {
 
 typedef struct {
     const Nv2aVertex  *vertices;    /* triangle list: count is a multiple of 3 */
-    uint32_t           count;
+    uint32_t           count;       /* 0: an XF batch wholly off the clip rectangle -- no pixel,
+                                     * but its textures, blend and depth reads are real (frame
+                                     * skip marks them); a back end must not draw or acquire */
     const Nv2aTexture *texture;     /* NULL: untextured */
     const Nv2aRenderState *state;
     const Nv2aVertexEx *vertices_ex;/* the same triangles, every interpolant */

@@ -37,8 +37,9 @@
  *     triangles through the near plane, which are clipped into copies (t8),
  *     strips and fans (t9). The triangles read a repeated index through the
  *     first use of its vertex (s_xsrc) instead of a copy for each index: a
- *     corner read from the wrong place would be a stale vertex, so t4-t9 are
- *     the check of that, in both arrays.
+ *     corner read from the wrong place would be a stale vertex; through
+ *     the back end its cache (s_xbv[s_xsrc[i]]) hides a wrong pointer, so t8
+ *     (corners made by clipping) and t11 (the software path) are what catch it.
  *   - t11: the same on the software path (no back end): the colour surface
  *     after the grid with 8 threads equals the 1-thread one byte for byte, the
  *     surface filled before each pass and another batch drawn between.
@@ -590,7 +591,6 @@ int main(void)
     /* (t11) the software path: no back end, the surface itself. */
     nv2a_backend_register(NULL);
     surface_same();
-    nv2a_backend_register(&s_backend);
 
     nv2a_backend_register(NULL);
     free(s_be.v);

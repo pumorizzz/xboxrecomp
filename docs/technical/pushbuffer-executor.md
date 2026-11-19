@@ -629,7 +629,7 @@ over several threads (`RECOMP_VSH_THREADS`, default half the logical
 processors): the executor marks which positions run and which reuse another's
 result, the runs go in chunks to the executor and its helpers; the triangles
 then read a repeated position through `s_xsrc` (`xf_at`), no 116-byte copy for
-each index (~42 thousand a heavy Carbon frame, ~1 ms of the Deck imitation;
+each index (~42 thousand a heavy Carbon frame, 0.3-0.6 ms of the Deck imitation;
 the sequential branch, one thread or constants written, still copies and is the
 reference of `tests/nv2a_vsh_threads`). Each helper takes the executor's MXCSR, so the results
 are the same bit for bit (`tests/nv2a_vsh_threads`, flush-to-zero included).
@@ -680,16 +680,22 @@ vertices are the triangles' own, not clipped copies), is not sent
 It is not sent only when the back end's last call was an XF draw to the same
 colour surface and depth buffer: both target caches then already hold them as
 the most recent, so skipping the call moves no LRU order, makes no target
-switch (`rt_taken`), frees and grows no target and evicts no depth. What is
-put off until the next reader is what an empty batch or a skipped frame
-already puts off (`rt_check`, texture resolves and hashes of the epoch, the
-source target's `rt_as_texture`, the writeback before a decode, the frame
-skip's journal); `note_drawn` is still called when the batch would have had a
-triangle with an area, so the flip shows the same surface. The picture, depth,
-stencil, zpass counts and guest RAM are bit for bit those of the draw
-(`tests/nv2a_near_clip` o1-o16 on a fake back end; `tests/nv2a_gpu_backend`
-`nv2a-gpu-offclip`, `-scaled`: pixels, depth/stencil and written-back RAM equal
-with and without, four draws fewer); only the diagnostic counters change. With
+switch (`rt_taken`), frees and grows no target and evicts no depth. The back
+end still gets the call, with no vertices (count 0): `gpu_draw` marks what the
+draw reads (its textures, the target it blends into, the depth it tests) for
+frame skip's tracking and journal, and `exec_draw` leaves at count < 3 before
+`rt_acquire`. Without it a window that did not see the read would call the
+target self-contained and drop its work, and the next window would read it
+stale. What is put off until the next reader is what an empty batch already
+puts off (`rt_check`, texture resolves and hashes of the epoch, the source
+target's `rt_as_texture`, the writeback before a decode); `note_drawn` is still
+called when the batch would have had a triangle with an area, so the flip shows
+the same surface. The picture, zpass counts and guest RAM are bit for bit
+those of the draw (`tests/nv2a_near_clip` o1-o16 on a fake back end;
+`tests/nv2a_gpu_backend` `nv2a-gpu-offclip`, `-scaled`: the pixels of the two
+targets and the written-back RAM equal with and without, four draws fewer;
+`nv2a-gpu-skip-s30`: frame skip with a clipped read, stale 0); only the
+diagnostic counters change. With
 a back end that also shadows (`compare`) the software path draws the batch and
 the GPU does not get it. `RECOMP_XF_OFFCLIP=0` turns it off. On the Deck
 imitation in Carbon (the Matron talking to the Mayor): ~29 draws (~21-22

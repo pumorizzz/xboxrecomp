@@ -99,7 +99,9 @@
  *        every window is forecast shown -- all shown, none logged or
  *        mispredicted. s28b: RECOMP_FRAME_SKIP_FORECAST=rate keeps the old
  *        rule (windows logged, forecast SKIP wrong).
- *   s29  s28 with one flip the presenter held back: held > 0 after it, and
+ *   s30  L=30, a read of T that lies wholly off the clip rectangle still counts
+ *        as a read: frame 8 sees frame 7's T, not the last shown frame's.
+ *   s29  s28 with four flips the presenter held back (10-13): held > 0 after, and
  *        once it is out of the last 64 flips, frames 100-149 are forecast
  *        shown again (nothing logged or mispredicted).
  *
@@ -1291,7 +1293,9 @@ static void s27(void)
  * flips land 1-1-2 ticks apart (Carbon on the Deck, 45 flips a second with no
  * limiter). The presenter's rate is not known -- it held nothing back -- so
  * every window is forecast shown: all 120 flips shown, nothing logged,
- * nothing mispredicted, nothing drawn after being logged. The old rule (R the
+ * nothing mispredicted, nothing drawn after being logged. (The plain 1-1-2
+ * also passes with the old rule, the credit staying slack; s29 is the check
+ * of it.) The old rule (R the
  * rate of flips, 0.75; a show at a credit under one zeroes it) forecast SKIP
  * on every third window, journalled it and replayed it at the next flip, the
  * presenter ready (s28b, RECOMP_FRAME_SKIP_FORECAST=rate). */
@@ -1359,6 +1363,45 @@ static void s29(void)
     CHECK(st(ST_LOGGED) - lg0 == 0);
     CHECK(st(ST_MP_SKIP) + st(ST_MP_SHOW) - mp0 == 0);
     CHECK(nv2a_gpu_test_skip_held() == 0);
+}
+
+/* s30: a read of T that lies wholly off the clip rectangle (RECOMP_XF_OFFCLIP)
+ * still counts as a read for frame skip. L=30; frames 1-7 draw into P a
+ * visible rectangle, then a rectangle far left of P that samples T (clipped:
+ * the executor hands the back end the call with no vertices), then clear T and
+ * draw into it. Without the read marked, T's first access in a window is its
+ * clear -- the target looks self-contained and the work of a skipped window
+ * (frames 1, 3, 5, 7) is dropped. Frame 8 (shown) then reads T for real into
+ * P: it must see frame 7's T, which was dropped and is a stale read. */
+static void s30(void)
+{
+    int i;
+    uint32_t in = 0, out = 0, want_out = acol(7);
+    nv2a_pb_exec_test_tick(1);
+    for (i = 1; i <= 8; i++) {
+        surface(P, 64, 64, 256, 1);
+        clear(0xF3, col(i));                 /* the boundary */
+        rect(0, 48, 8, 56, WHITE_TEX, 64, 64, 256, 0, 0, 0);          /* visible, into P */
+        if (i < 8)
+            rect(-60, 0, -4, 32, T, 64, 64, 256, 0, 0, 0);           /* reads T, off the rectangle */
+        else
+            rect(0, 0, 64, 32, T, 64, 64, 256, 0, 0, 0);             /* reads T for real */
+        surface(T, 64, 64, 256, 0);
+        clear(0xF0, acol(i));
+        rect(s2_x(i), 0, s2_x(i) + 8, 8, WHITE_TEX, 64, 64, 256, 0, 0, 0);
+        surface(P, 64, 64, 256, 1);
+        rect(0, 48, 8, 56, WHITE_TEX, 64, 64, 256, 0, 0, 0);          /* the last draw: into P, which the flip shows */
+        nv2a_pb_exec_sync();
+        if (shown_flip() && i == 8) {
+            in = px(P, (uint32_t)s2_x(7) + 2, 2);
+            out = px(P, (uint32_t)s2_x(7) + 10, 20);
+        }
+    }
+    printf("s30: frame 8 shows T of frame 7: %08X (want white), %08X (want %08X); stale %u,"
+           " replayed not self-contained %u\n", in, out, want_out, st(ST_STALE), st(ST_RP_NOTSELF));
+    CHECK(in == 0xFFFFFFFFu);
+    CHECK(out == want_out);
+    CHECK(st(ST_STALE) == 0);
 }
 
 static HWND hidden_window(void)
@@ -1467,6 +1510,7 @@ int main(int argc, char **argv)
     else if (!strcmp(sc, "s28")) s28(0);
     else if (!strcmp(sc, "s28b")) s28(1);
     else if (!strcmp(sc, "s29")) s29();
+    else if (!strcmp(sc, "s30")) s30();
     else { printf("unknown scenario %s\n", sc); return 2; }
 
     printf("nv2a_gpu_skip %s: %s\n", sc, s_fail ? "FAILED" : "OK");

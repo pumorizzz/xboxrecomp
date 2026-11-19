@@ -1,4 +1,4 @@
-/* A batch wholly off the clip rectangle is not sent to the back end.
+/* A batch wholly off the clip rectangle reaches the back end with no vertices.
  *
  * A Carbon camera pull-back draws ~21% of its indices as triangles that lie
  * wholly outside the surface. Neither rasteriser can write a pixel for them
@@ -11,9 +11,11 @@
  *
  * The program is mov oPos, v0 (final), attribute 0 float4, c[58] = (1,1,1,1),
  * c[59] = 0: the vertices are the surface's pixels. Surface 256x256, clip
- * rectangle the whole of it. Every case is run with 1 and with 8 vertex
- * threads, after a visible XF draw into the same surface and depth buffer
- * (the one before a case that is kept for another reason is stated).
+ * rectangle the whole of it. The cases of one batch (o1-o10, o13) run with 1
+ * and with 8 vertex threads, after a visible XF draw into the same surface and
+ * depth buffer; o11, o12 and o14-o16 run once (8 threads). A clipped batch
+ * reaches the back end with no vertices (count 0, the draw call is what frame
+ * skip's tracking needs): "called" below means a draw with vertices.
  *
  *   o1   every vertex left of the rectangle (x -60..-10): the back end is not
  *        called, offclip_stats counts a draw.
@@ -90,7 +92,7 @@ static void mf(uint32_t method, float f) { m(method, f2u(f)); }
 
 /* ---- the fake back end -------------------------------------------------- */
 static struct {
-    uint32_t draws, clears, presents;
+    uint32_t draws, empties, clears, presents;
     uint32_t last_present;
     uint32_t n;                         /* vertices of the last draw */
     float max_x;
@@ -107,6 +109,10 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
 {
     uint32_t i;
     (void)s;
+    if (b->count == 0) {                /* a clipped batch: the call, no vertices */
+        s_be.empties++;
+        return;
+    }
     s_be.draws++;
     s_be.n = b->count;
     s_be.max_x = -1e30f;
@@ -134,6 +140,7 @@ static const Nv2aBackend s_backend_shadow = {
 };
 
 static int s_fail;
+static int s_shadow;                    /* the back end in use shadows (compare) */
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); s_fail = 1; } } while (0)
 
 /* A colour surface w x h (logical size; aa 0 or 2) with depth buffer zva. */
@@ -199,12 +206,19 @@ static void batch_case_ex(const char *name, uint32_t prim, const float (*v)[4], 
     static const int threads[2] = { 1, 8 };
     int t;
     for (t = 0; t < 2; t++) {
-        uint32_t d0, o0;
+        uint32_t d0, o0, e0;
         nv2a_pb_exec_set_vsh_threads(threads[t]);
         visible();
         d0 = s_be.draws;
         o0 = stat(0);
+        e0 = s_be.empties;
         draw(prim, v, n);
+        /* a clipped batch reaches the back end as a call with no vertices (on a
+         * back end that does not shadow) */
+        if (want_skipped && s_be.empties - e0 != (s_shadow ? 0u : 1u)) {
+            printf("FAIL: %s with %d thread(s): %u empty calls\n", name, threads[t], s_be.empties - e0);
+            s_fail = 1;
+        }
         if ((s_be.draws != d0) != want_called || (stat(0) - o0 != 0) != want_skipped) {
             printf("FAIL: %s with %d thread(s): back end called %u times (want %s), not sent %u"
                    " (want %s)\n", name, threads[t], s_be.draws - d0, want_called ? "1" : "0",
@@ -347,6 +361,7 @@ int main(int argc, char **argv)
 
     /* o13: compare (a back end that shadows): not sent, the visible one is. */
     nv2a_backend_register(&s_backend_shadow);
+    s_shadow = 1;
     surface(BIG_AT, 256, 256, 256 * 4, Z1_AT, 0);
     batch_case("o13 shadow, off the rectangle", 5, L, 3, 0);
     {

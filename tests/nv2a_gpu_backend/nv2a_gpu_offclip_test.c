@@ -1,11 +1,13 @@
 /* Draws off the clip rectangle leave no trace on the GPU (RECOMP_XF_OFFCLIP).
  *
- * The executor does not hand the back end a batch that lies wholly outside
- * the surface's clip rectangle when the back end's last call was an XF draw to
- * the same colour surface and depth buffer (tests/nv2a_near_clip, o1-o16, do
- * the rule on a fake back end). On the real D3D11 back end that must change
- * nothing but the count of draws: every pixel, the depth and the stencil, and
- * what is written back to guest RAM, bit for bit.
+ * The executor hands the back end a batch that lies wholly outside the
+ * surface's clip rectangle with no vertices (count 0) when the back end's
+ * last call was an XF draw to the same colour surface and depth buffer
+ * (tests/nv2a_near_clip, o1-o16, do the rule on a fake back end). On the real
+ * D3D11 back end that must change nothing but the count of draws: the pixels
+ * of the targets and what is written back to guest RAM, bit for bit. (Depth
+ * and stencil are written by the "above" draw, which a clipped batch never
+ * reaches either way; they are not read back here.)
  *
  * One frame, twice, on two sets of surfaces of the same sizes -- the first
  * with nv2a_pb_exec_set_offclip(0), the second with (1): a target T (cleared,
@@ -18,7 +20,7 @@
  *          dirty: written back before the texture is decoded).
  * Then a flip and every dirty target written back. P and T, pixel by pixel on
  * the GPU and byte by byte in guest RAM, must be the same in the two runs; the
- * second run made four draws fewer (gpu ops) and counted four batches not sent.
+ * second run made four draws fewer (gpu ops) and counted four clipped batches.
  * (-scaled: at 3x3 with 4x MSAA.)
  *
  * Harness as nv2a_gpu_skip_test.c: WARP, no window, no frame skip. */
