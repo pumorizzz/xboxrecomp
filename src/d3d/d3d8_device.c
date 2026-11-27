@@ -144,6 +144,7 @@ void d3d8_PresentFrame(void)
         if (msg.message == WM_QUIT) {
             /* ExitProcess skips atexit, where the summary would print. */
             recomp_exit_hook_run("window");
+            fflush(stderr);   /* buffered in a file or pipe: ExitProcess does not flush the CRT */
             ExitProcess(0);
         }
         TranslateMessage(&msg);
@@ -463,6 +464,7 @@ static HRESULT __stdcall dev_Present(IDirect3DDevice8 *self, const RECT *src, co
     while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
         if (msg.message == WM_QUIT) {
             recomp_exit_hook_run("window");     /* ExitProcess skips atexit */
+            fflush(stderr);   /* buffered in a file or pipe: ExitProcess does not flush the CRT */
             ExitProcess(0);
         }
         TranslateMessage(&msg);
@@ -1397,6 +1399,7 @@ static HRESULT __stdcall dev_Swap(IDirect3DDevice8 *self, DWORD Flags)
     while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
         if (msg.message == WM_QUIT) {
             recomp_exit_hook_run("window");     /* ExitProcess skips atexit */
+            fflush(stderr);   /* buffered in a file or pipe: ExitProcess does not flush the CRT */
             ExitProcess(0);
         }
         TranslateMessage(&msg);

@@ -1,9 +1,11 @@
 /*
  * text_block.h -- the lines of a periodic report written to a stream in one go.
  *
- * fbos makes stderr unbuffered (setvbuf _IONBF, so a crash loses nothing),
- * and the UCRT then formats each fprintf into a file or a pipe a character at
- * a time -- a WriteFile per byte. A 5 KB report was 5300 of them: 300-400 ms
+ * fbos makes stderr unbuffered in a console or with FBOS_LOG_UNBUFFERED=1
+ * (setvbuf _IONBF, so a crash loses nothing), and the UCRT then formats each
+ * fprintf into a file or a pipe a character at a time -- a WriteFile per byte
+ * (buffered into a file or pipe, the block still saves the per-call cost).
+ * A 5 KB report was 5300 of them: 300-400 ms
  * on the executor thread every ten seconds under a PowerShell Start-Process
  * redirect, 80 ms in a console, while the game waited on its fence. Lines are
  * formatted into the caller's buffer and leave in one fwrite; a full block is
