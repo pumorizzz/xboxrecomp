@@ -338,11 +338,32 @@ static struct {
     uint64_t wb_bytes, up_bytes;
     double stall_ms;
     DWORD last_tick;
+    uint32_t taken_par;                 /* rt_taken compares done on the helper threads */
+    /* Indexed draws: draws, corners, distinct vertices sent; the check's corners and
+     * those that differ (RECOMP_GPU_RASTER_INDEXED_VERIFY). */
+    uint32_t idx_draws, idx_corners, idx_verts, idx_chk, idx_chk_diff;
 } s_st;
 /* The back end's own cost for the `[GPU] executor:` line (nv2a_backend_ticks()
  * units): 0 rt_taken, 1 rt_check, 2 tex_resolve in exec_draw, 3 vertex upload
  * and the draw calls. */
 static uint64_t s_cost[NV2A_BACKEND_COSTS];
+/* Costs count only inside the back end's draw and clear calls (gpu_draw,
+ * gpu_clear), so taken/check/textures/upload are parts of the executor's
+ * `back end` figure: the same calls made from a sync, a present or a flip are
+ * the `flip` and `other` figures' business. */
+static int s_cost_on;
+static uint64_t cost_ticks(void) { return s_cost_on ? nv2a_backend_ticks() : 0; }
+
+/* RECOMP_GPU_RASTER_TAKEN_PAR=0: rt_taken compares on one thread. */
+static int s_taken_par = 1;
+#define TAKEN_PAR_MIN (256u << 10)      /* less is not worth waking the helpers for */
+#define TAKEN_PIECE_BYTES (64u << 10)
+/* The index buffer of indexed draws (Nv2aBatch.index). */
+#define IB_BYTES (4u << 20)
+static ID3D11Buffer *s_ib;
+static uint32_t s_ib_pos;
+static int s_idx_mode = 1;              /* RECOMP_GPU_RASTER_INDEXED=0: 0; _VERIFY=1: 2 */
+static uint32_t s_idx_said;
 static double s_qpc_ms;
 
 static uint8_t *guest(uint32_t va)
@@ -624,9 +645,9 @@ static int rt_check_body(GpuRt *r)
 
 static int rt_check(GpuRt *r)
 {
-    uint64_t t0 = nv2a_backend_ticks();
+    uint64_t t0 = cost_ticks();
     int rc = rt_check_body(r);
-    s_cost[1] += nv2a_backend_ticks() - t0;
+    s_cost[1] += cost_ticks() - t0;
     return rc;
 }
 
@@ -692,6 +713,26 @@ static int rt_take_dirty(GpuRt *r, uint32_t *x0, uint32_t *y0, uint32_t *x1,
  * RAM as it is. Compared once an epoch where it is sampled or drawn into --
  * that happens per draw -- but before every writeback: a writeback is rare,
  * and the CPU may have taken the bytes since this epoch's look. */
+/* One piece of rt_taken's compare: rows [lo, hi) of the dirty rectangle. */
+typedef struct {
+    const uint8_t *g, *sh;
+    uint32_t pitch, rb, off, len, y0;
+    volatile LONG differs;
+} TakenJob;
+
+static void taken_rows(void *a, uint32_t lo, uint32_t hi)
+{
+    TakenJob *j = (TakenJob *)a;
+    uint32_t y;
+
+    for (y = lo; y < hi && !j->differs; y++)
+        if (memcmp(j->g + (size_t)(j->y0 + y) * j->pitch + j->off,
+                   j->sh + (size_t)(j->y0 + y) * j->rb + j->off, j->len) != 0) {
+            j->differs = 1;
+            break;
+        }
+}
+
 static int rt_taken_body(GpuRt *r, int every_time)
 {
     uint32_t rb = rt_row_bytes(r), y, x0, x1, y1;
@@ -726,23 +767,42 @@ static int rt_taken_body(GpuRt *r, int every_time)
     }
     s_st.taken_n++;
     s_st.taken_bytes += (uint64_t)(y1 - r->dy0) * (x1 - x0) * r->bpp;
-    for (y = r->dy0; y < y1; y++)
-        if (memcmp(g + (size_t)y * r->pitch + x0 * r->bpp,
-                   r->shadow + (size_t)y * rb + x0 * r->bpp, (x1 - x0) * r->bpp) != 0) {
+    {
+        uint32_t rows = y1 - r->dy0, len = (x1 - x0) * r->bpp;
+        int differs = 0;
+
+        if (s_taken_par && (uint64_t)rows * len >= TAKEN_PAR_MIN) {
+            /* Read-only on both sides and synchronous (fork-join), so the
+             * result is the serial loop's. */
+            TakenJob j;
+            uint32_t piece = TAKEN_PIECE_BYTES / len;
+
+            j.g = g; j.sh = r->shadow; j.pitch = r->pitch; j.rb = rb;
+            j.off = x0 * r->bpp; j.len = len; j.y0 = r->dy0; j.differs = 0;
+            if (nv2a_backend_parallel(taken_rows, &j, rows, piece ? piece : 1))
+                s_st.taken_par++;
+            differs = j.differs != 0;
+        } else {
+            for (y = r->dy0; y < y1 && !differs; y++)
+                differs = memcmp(g + (size_t)y * r->pitch + x0 * r->bpp,
+                                 r->shadow + (size_t)y * rb + x0 * r->bpp, len) != 0;
+        }
+        if (differs) {
             r->dirty = 0;
             r->need_full = 1;           /* rt_check uploads guest RAM whole */
             r->epoch_checked = EPOCH_NONE;
             s_st.taken++;
             return 1;
         }
+    }
     return 0;
 }
 
 static int rt_taken(GpuRt *r, int every_time)
 {
-    uint64_t t0 = nv2a_backend_ticks();
+    uint64_t t0 = cost_ticks();
     int rc = rt_taken_body(r, every_time);
-    s_cost[0] += nv2a_backend_ticks() - t0;
+    s_cost[0] += cost_ticks() - t0;
     return rc;
 }
 
@@ -1737,9 +1797,80 @@ static void draw_vertices_body(const Nv2aVertexEx *v, uint32_t n, int query)
 
 static void draw_vertices(const Nv2aVertexEx *v, uint32_t n, int query)
 {
-    uint64_t t0 = nv2a_backend_ticks();
+    uint64_t t0 = cost_ticks();
     draw_vertices_body(v, n, query);
-    s_cost[3] += nv2a_backend_ticks() - t0;
+    s_cost[3] += cost_ticks() - t0;
+}
+
+/* Corner i of a batch, in either form. */
+static inline const Nv2aVertexEx *bvx(const Nv2aBatch *b, uint32_t i)
+{
+    return b->index ? &b->base_ex[b->index[i]] : &b->vertices_ex[i];
+}
+
+/* The indexed form: the distinct vertices once into the vertex ring, the
+ * corners as 32-bit indices into the index ring, one DrawIndexed whose
+ * BaseVertexLocation is where this batch's vertices start. Too big for a ring
+ * (or no index buffer): the corners gathered and sent as before. */
+static void draw_indexed(const Nv2aVertexEx *base, uint32_t nbase, const uint32_t *ix,
+                         uint32_t n, int query)
+{
+    static Nv2aVertexEx s_gather[4095];
+    uint64_t t0 = cost_ticks();
+    uint32_t vbytes = nbase * VTX_BYTES, ibytes = n * 4;
+    D3D11_MAP mt = D3D11_MAP_WRITE_NO_OVERWRITE;
+    D3D11_MAPPED_SUBRESOURCE m;
+    ID3D11Query *q = NULL;
+
+    if (n < 3)
+        return;
+    if (!s_ib || nbase == 0 || nbase > VB_BYTES / VTX_BYTES || ibytes > IB_BYTES) {
+        uint32_t off = 0;
+        while (off < n) {
+            uint32_t c = n - off < 4095 ? n - off : 4095, i;
+            for (i = 0; i < c; i++)
+                s_gather[i] = base[ix[off + i]];
+            draw_vertices_body(s_gather, c - c % 3, query);
+            off += c;
+        }
+        s_cost[3] += cost_ticks() - t0;
+        return;
+    }
+    if (s_vb_pos == 0 || s_vb_pos + vbytes > VB_BYTES) {
+        s_vb_pos = 0;
+        mt = D3D11_MAP_WRITE_DISCARD;
+    }
+    if (FAILED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)s_vb, 0, mt, 0, &m)))
+        return;
+    memcpy((uint8_t *)m.pData + s_vb_pos, base, vbytes);
+    ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)s_vb, 0);
+    mt = D3D11_MAP_WRITE_NO_OVERWRITE;
+    if (s_ib_pos == 0 || s_ib_pos + ibytes > IB_BYTES) {
+        s_ib_pos = 0;
+        mt = D3D11_MAP_WRITE_DISCARD;
+    }
+    if (FAILED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)s_ib, 0, mt, 0, &m)))
+        return;
+    memcpy((uint8_t *)m.pData + s_ib_pos, ix, ibytes);
+    ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)s_ib, 0);
+    ID3D11DeviceContext_IASetIndexBuffer(s_ctx, s_ib, DXGI_FORMAT_R32_UINT, 0);
+    if (query)
+        q = query_begin();
+    ID3D11DeviceContext_DrawIndexed(s_ctx, n, s_ib_pos / 4, (INT)(s_vb_pos / VTX_BYTES));
+    if (q)
+        query_end(q);
+    s_vb_pos += vbytes;
+    s_ib_pos += ibytes;
+    s_cost[3] += cost_ticks() - t0;
+}
+
+/* A batch's triangles, in the form it came in. */
+static void draw_batch(const Nv2aBatch *b, int query)
+{
+    if (b->index)
+        draw_indexed(b->base_ex, b->base_count, b->index, b->count - b->count % 3, query);
+    else
+        draw_vertices(b->vertices_ex, b->count - b->count % 3, query);
 }
 
 /* ---- RECOMP_GPU_RASTER_PSCHECK -------------------------------------------- */
@@ -1877,7 +2008,7 @@ static void pscheck_draw(const Nv2aBatch *b, const PsConsts *pc, ID3D11PixelShad
         ID3D11DeviceContext_RSSetScissorRects(s_ctx, 1, rc);
         ID3D11DeviceContext_ClearRenderTargetView(s_ctx, s_pc_rtv, sentinel);
         ID3D11DeviceContext_PSSetShader(s_ctx, k ? s_ps_ref : ps, NULL, 0);
-        draw_vertices(b->vertices_ex, b->count - b->count % 3, 0);
+        draw_batch(b, 0);
         ID3D11DeviceContext_CopySubresourceRegion(s_ctx, (ID3D11Resource *)s_pc_stage[k], 0,
                                                   x0, y0, 0, (ID3D11Resource *)s_pc_tex, 0,
                                                   &box);
@@ -2157,8 +2288,8 @@ static void exec_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     ID3D11PixelShader *ps;
     int xf = b->kind == NV2A_BATCH_XF;
 
-    if ((s->bytes_per_pixel != 2 && s->bytes_per_pixel != 4) || !b->vertices_ex
-        || b->count < 3)
+    if ((s->bytes_per_pixel != 2 && s->bytes_per_pixel != 4)
+        || (!b->vertices_ex && !b->index) || b->count < 3)
         return;
     need = stages_needed(b);
     r = rt_acquire(s);
@@ -2206,9 +2337,9 @@ static void exec_draw(const Nv2aSurface *s, const Nv2aBatch *b)
                             rt_writeback(&s_rt[i]);
                         }
                 {
-                    uint64_t sp0 = nv2a_backend_ticks();
+                    uint64_t sp0 = cost_ticks();
                     srv[st] = tex_resolve(t);
-                    s_cost[2] += nv2a_backend_ticks() - sp0;
+                    s_cost[2] += cost_ticks() - sp0;
                 }
             }
         }
@@ -2295,8 +2426,12 @@ static void exec_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     GPROF_MARK(!xf ? GP_DRAW_SCREEN : b->use_rc ? GP_DRAW_RC : GP_DRAW_FFP, r->va);
     ps = pick_ps(&pc);
     use_ps(ps);
-    draw_vertices(b->vertices_ex, b->count - b->count % 3,
-                  xf && rs->zpass_enable && !s_compare);
+    draw_batch(b, xf && rs->zpass_enable && !s_compare);
+    if (b->index) {
+        s_st.idx_draws++;
+        s_st.idx_corners += b->count - b->count % 3;
+        s_st.idx_verts += b->base_count;
+    }
     r->stale = 1;
     /* Dirty is what the triangles cover, not the whole clip: the bounding box
      * of the vertices, inside the scissor. */
@@ -2309,7 +2444,7 @@ static void exec_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         float bx0 = FLT_MAX, by0 = FLT_MAX, bx1 = -FLT_MAX, by1 = -FLT_MAX;
         LONG gx0, gy0, gx1, gy1;
         for (i = 0; i < b->count; i++) {
-            const Nv2aVertexEx *v = &b->vertices_ex[i];
+            const Nv2aVertexEx *v = bvx(b, i);
             if (v->x != v->x || v->y != v->y)
                 continue;
             if (v->x < bx0) bx0 = v->x;
@@ -2353,11 +2488,30 @@ static void exec_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         }
     }
     s_st.draws++;
+    if (b->index && b->vertices_ex) {
+        /* RECOMP_GPU_RASTER_INDEXED_VERIFY: the batch came in both forms. */
+        for (i = 0; i < b->count; i++) {
+            const uint32_t *a = (const uint32_t *)bvx(b, i);
+            const uint32_t *o = (const uint32_t *)&b->vertices_ex[i];
+            s_st.idx_chk++;
+            if (memcmp(a, o, VTX_BYTES) != 0) {
+                uint32_t w = 0;
+                s_st.idx_chk_diff++;
+                while (w < VTX_BYTES / 4 - 1 && a[w] == o[w])
+                    w++;
+                if (s_idx_said < 8) {
+                    s_idx_said++;
+                    fprintf(stderr, "[GPURAST] indexed check: corner %u word %u indexed %08X"
+                                    " old %08X\n", i, w, a[w], o[w]);
+                }
+            }
+        }
+    }
     if (s_compare)
         for (i = 0; i + 2 < b->count; i += 3) {
             uint32_t k;
             for (k = 0; k < 3; k++) {
-                const Nv2aVertexEx *v = &b->vertices_ex[i + k];
+                const Nv2aVertexEx *v = bvx(b, i + k);
                 if (fabsf(v->x) > FAR_COORD || fabsf(v->y) > FAR_COORD)
                     break;
             }
@@ -2733,37 +2887,38 @@ static int fs_covers(const Nv2aSurface *s, const Nv2aBatch *b)
     float cx[4], cy[4];
     int zclip = b->kind == NV2A_BATCH_XF && rs->depth_max > rs->depth_min;
 
-    if (!b->vertices_ex || n < 3 || !fs_opaque(b) || !fs_target_rect(s, &W, &H))
+    if ((!b->vertices_ex && !b->index) || n < 3 || !fs_opaque(b) || !fs_target_rect(s, &W, &H))
         return 0;
     cx[0] = 0.5f; cy[0] = 0.5f; cx[1] = (float)W - 0.5f; cy[1] = 0.5f;
     cx[2] = 0.5f; cy[2] = (float)H - 0.5f; cx[3] = (float)W - 0.5f; cy[3] = (float)H - 0.5f;
     for (t = 0; t < n && t < 48; t += 3) {
-        const Nv2aVertexEx *v = &b->vertices_ex[t];
-        const Nv2aVertexEx *p[4];
+        const Nv2aVertexEx *v[3], *p[4];
         int i;
+        v[0] = bvx(b, t); v[1] = bvx(b, t + 1); v[2] = bvx(b, t + 2);
         if (zclip) {
             int ok = 1;
             for (i = 0; i < 3 && ok; i++)
-                ok = v[i].z >= rs->depth_min && v[i].z <= rs->depth_max;
+                ok = v[i]->z >= rs->depth_min && v[i]->z <= rs->depth_max;
             if (!ok)
                 continue;
         }
-        p[0] = &v[0]; p[1] = &v[1]; p[2] = &v[2];
+        p[0] = v[0]; p[1] = v[1]; p[2] = v[2];
         if (fs_poly_has(p, 3, cx, cy))
             return 1;
         if (t + 6 <= n) {               /* the next triangle completing a quad */
-            const Nv2aVertexEx *w = &v[3];
+            const Nv2aVertexEx *w[3];
             int sh[3], ns = 0, u = -1, j, a, k;
+            w[0] = bvx(b, t + 3); w[1] = bvx(b, t + 4); w[2] = bvx(b, t + 5);
             for (i = 0; i < 3; i++) {
                 sh[i] = -1;
                 for (j = 0; j < 3; j++)
-                    if (fs_same(&w[i], &v[j]))
+                    if (fs_same(w[i], v[j]))
                         sh[i] = j;
                 if (sh[i] >= 0) ns++; else u = i;
             }
             if (ns != 2 || u < 0)
                 continue;
-            if (zclip && !(w[u].z >= rs->depth_min && w[u].z <= rs->depth_max))
+            if (zclip && !(w[u]->z >= rs->depth_min && w[u]->z <= rs->depth_max))
                 continue;
             /* v's vertex not shared, then around: a, s1, w[u], s2 */
             for (a = 0; a < 3; a++) {
@@ -2773,7 +2928,7 @@ static int fs_covers(const Nv2aSurface *s, const Nv2aBatch *b)
                 if (k == 3)
                     break;
             }
-            p[0] = &v[a]; p[1] = &v[(a + 1) % 3]; p[2] = &w[u]; p[3] = &v[(a + 2) % 3];
+            p[0] = v[a]; p[1] = v[(a + 1) % 3]; p[2] = w[u]; p[3] = v[(a + 2) % 3];
             if (fs_poly_has(p, 4, cx, cy))
                 return 1;
         }
@@ -2943,7 +3098,7 @@ static int fs_log_clear(const Nv2aSurface *s, const Nv2aRenderState *rs, uint32_
 
 static int fs_log_draw(const Nv2aSurface *s, const Nv2aBatch *b)
 {
-    size_t vbytes = b->vertices_ex ? (size_t)b->count * VTX_BYTES : 0;
+    size_t vbytes = (b->vertices_ex || b->index) ? (size_t)b->count * VTX_BYTES : 0;
     FsDraw *d = (FsDraw *)fs_alloc(FS_DRAW_HEAD + vbytes);
     const Nv2aRenderState *rs = b->state;
     if (!d)
@@ -2956,8 +3111,22 @@ static int fs_log_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     d->has_rc = b->rc != NULL;
     if (b->rc)
         d->rc = *b->rc;
-    if (vbytes)
-        memcpy((uint8_t *)d + FS_DRAW_HEAD, b->vertices_ex, vbytes);
+    if (vbytes) {
+        /* The journal holds the corners, whatever form the batch came in, so
+         * a replay is the same as before the indexed form. */
+        uint8_t *dst = (uint8_t *)d + FS_DRAW_HEAD;
+        if (b->vertices_ex) {
+            memcpy(dst, b->vertices_ex, vbytes);
+        } else {
+            uint32_t i;
+            for (i = 0; i < b->count; i++)
+                memcpy(dst + (size_t)i * VTX_BYTES, bvx(b, i), VTX_BYTES);
+        }
+        d->b.vertices_ex = (const Nv2aVertexEx *)dst;
+    }
+    d->b.index = NULL;
+    d->b.base_ex = NULL;
+    d->b.base_count = 0;
     d->hashed = 0;
     d->window_no = s_fs.window_no;
     d->flip_no = s_flip_no;
@@ -3120,7 +3289,9 @@ static void gpu_clear(const Nv2aSurface *s, const Nv2aRenderState *rs,
         }
         fs_track_clear(s, rs, flags);
     }
+    s_cost_on = 1;
     exec_clear(s, rs, flags, argb, zs);
+    s_cost_on = 0;
 }
 
 static void gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
@@ -3135,7 +3306,9 @@ static void gpu_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         }
         fs_track_draw(s, b);
     }
+    s_cost_on = 1;
     exec_draw(s, b);
+    s_cost_on = 0;
 }
 
 /* ---- sync, reports, flips ----------------------------------------------- */
@@ -3402,18 +3575,24 @@ static void gpu_flip(void)
                         " rt as texture %u, GPU presents %u, readback stall ms %.1f"
                         " (writebacks for: textures %u, dropped targets %u, syncs %u,"
                         " presents %u), dropped as taken by the title %u, combiners: own %u, generic %u"
-                        " draws (%u states without a shader)\n",
+                        " draws (%u states without a shader), indexed draws %u"
+                        " (%u vertices for %u corners)",
                 (double)(now - s_st.last_tick) / 1000.0, s_st.flips, s_st.draws,
                 s_st.writebacks, (double)s_st.wb_bytes / 1048576.0,
                 s_st.uploads, (double)s_st.up_bytes / 1048576.0,
                 s_st.decodes, s_st.bc_uploads, s_st.rt_tex, s_st.presents, s_st.stall_ms,
                 s_st.wb_why[0], s_st.wb_why[1], s_st.wb_why[2], s_st.wb_why[3],
-                s_st.taken, s_st.rc_own, s_st.rc_generic, s_rc_nmiss);
+                s_st.taken, s_st.rc_own, s_st.rc_generic, s_rc_nmiss,
+                s_st.idx_draws, s_st.idx_verts, s_st.idx_corners);
+        if (s_idx_mode == 2)
+            text_block_printf(&tb, ", check %u corners, %u differ", s_st.idx_chk,
+                              s_st.idx_chk_diff);
+        text_block_printf(&tb, "\n");
         text_block_printf(&tb, "[GPURAST] epochs %u (methods %u, scan ends %u, flips %u);"
                         " compared: taken %u (%.1f MB), check %u (%.1f MB);"
                         " hashed: textures %u (%.1f MB), frame skip %u (%.1f MB);"
                         " order syncs kept %u; stale (verify %s): textures %u, targets %u,"
-                        " taken %u\n",
+                        " taken %u; taken on the helpers %u\n",
                 s_st.epochs_method + s_st.epochs_scan + s_st.epochs_flip, s_st.epochs_method,
                 s_st.epochs_scan, s_st.epochs_flip,
                 s_st.taken_n, (double)s_st.taken_bytes / 1048576.0,
@@ -3421,7 +3600,7 @@ static void gpu_flip(void)
                 s_st.hash_n, (double)s_st.hash_bytes_res / 1048576.0,
                 s_st.hash_n_fs, (double)s_st.hash_bytes_fs / 1048576.0,
                 s_st.syncs_kept, s_epoch_verify ? "on" : "off",
-                s_st.stale_tex, s_st.stale_rt, s_st.stale_taken);
+                s_st.stale_tex, s_st.stale_rt, s_st.stale_taken, s_st.taken_par);
         if (s_fs.on) {
             FsStats d = s_fst, o = s_fst_said;
             text_block_printf(&tb, "[GPURAST] frame skip: shown %u, skipped %u, not ready %u"
@@ -3530,6 +3709,8 @@ static void release_all(void)
     REL(s_cb_ps);
     REL(s_cb_vs);
     REL(s_vb);
+    REL(s_ib);
+    s_ib_pos = 0;
     REL(s_il);
     REL(s_ps_flat);
     for (i = 0; i < 3; i++)
@@ -3551,6 +3732,8 @@ static void bind_pipeline(void)
     ID3D11DeviceContext_IASetInputLayout(s_ctx, s_il);
     ID3D11DeviceContext_IASetPrimitiveTopology(s_ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ID3D11DeviceContext_IASetVertexBuffers(s_ctx, 0, 1, &s_vb, &stride, &offset);
+    if (s_ib)
+        ID3D11DeviceContext_IASetIndexBuffer(s_ctx, s_ib, DXGI_FORMAT_R32_UINT, 0);
     ID3D11DeviceContext_VSSetShader(s_ctx, s_vs, NULL, 0);
     ID3D11DeviceContext_PSSetShader(s_ctx, s_ps_screen, NULL, 0);
     s_ps_bound = s_ps_screen;
@@ -4275,6 +4458,40 @@ void nv2a_gpu_test_epoch_stats(uint32_t out[8])
     out[5] = s_st.stale_tex; out[6] = s_st.stale_rt; out[7] = s_st.stale_taken;
 }
 
+/* tests/nv2a_gpu_backend (nv2a_gpu_indexed_test.c, nv2a_gpu_takenpar_test.c). */
+void nv2a_gpu_test_set_taken_par(int on) { s_taken_par = on; }
+
+/* 0 old form, 1 indexed, 2 both forms and the check; without an index buffer
+ * or in compare mode the old form stays. */
+void nv2a_gpu_test_set_indexed(int mode)
+{
+    s_be.indexed = s_ib && !s_compare ? mode : 0;
+}
+
+/* Draws and corners sent indexed, vertices sent for them, check corners and
+ * those that differ, compares done on the helpers, targets dropped as taken. */
+void nv2a_gpu_test_idx_stats(uint32_t out[7])
+{
+    out[0] = s_st.idx_draws; out[1] = s_st.idx_corners; out[2] = s_st.idx_verts;
+    out[3] = s_st.idx_chk; out[4] = s_st.idx_chk_diff; out[5] = s_st.taken_par;
+    out[6] = s_st.taken;
+}
+
+/* The dirty rectangle of the target at va: dirty, x0, y0, x1, y1 (all 0 for
+ * a target that is not cached). */
+void nv2a_gpu_test_dirty(uint32_t va, uint32_t out[5])
+{
+    int i;
+    memset(out, 0, 5 * sizeof out[0]);
+    for (i = 0; i < MAX_RTS; i++)
+        if (s_rt[i].used && s_rt[i].va == va) {
+            out[0] = s_rt[i].dirty != 0;
+            out[1] = s_rt[i].dx0; out[2] = s_rt[i].dy0;
+            out[3] = s_rt[i].dx1; out[4] = s_rt[i].dy1;
+            return;
+        }
+}
+
 /* tests/nv2a_gpu_backend: every target's size at the internal scale (the
  * profile's whole-buffer clears and resolves cover it). */
 void nv2a_gpu_test_target_dims(uint32_t *w, uint32_t *h)
@@ -4640,6 +4857,11 @@ static int create_pipeline(void)
     bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     if (FAILED(ID3D11Device_CreateBuffer(s_dev, &bd, NULL, &s_vb)))
         goto done;
+    bd.ByteWidth = IB_BYTES;
+    bd.BindFlags = D3D11_BIND_INDEX_BUFFER;
+    if (FAILED(ID3D11Device_CreateBuffer(s_dev, &bd, NULL, &s_ib)))
+        s_ib = NULL;                    /* not fatal: no indexed draws */
+    bd.ByteWidth = VB_BYTES;
     bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     bd.ByteWidth = (UINT)((sizeof(VsConsts) + 15) & ~15u);
     if (FAILED(ID3D11Device_CreateBuffer(s_dev, &bd, NULL, &s_cb_vs)))
@@ -4760,6 +4982,21 @@ int nv2a_gpu_d3d11_install(void)
         s_sync_all = sy && strcmp(sy, "all") == 0;
         s_epoch_every = ep && strcmp(ep, "method") == 0;
         s_epoch_verify = ev && *ev && strcmp(ev, "0") != 0;
+        {
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable: 4996)          /* getenv: the file's other ones warn, these do not */
+#endif
+            const char *tp = getenv("RECOMP_GPU_RASTER_TAKEN_PAR");
+            const char *ix = getenv("RECOMP_GPU_RASTER_INDEXED");
+            const char *iv = getenv("RECOMP_GPU_RASTER_INDEXED_VERIFY");
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+            s_taken_par = !(tp && strcmp(tp, "0") == 0);
+            s_idx_mode = ix && strcmp(ix, "0") == 0 ? 0
+                         : iv && *iv && strcmp(iv, "0") != 0 ? 2 : 1;
+        }
         if (s_epoch_every)
             fprintf(stderr, "[GPURAST] epochs: every executor method ends one"
                             " (RECOMP_GPU_RASTER_EPOCH=method)\n");
@@ -4879,6 +5116,7 @@ int nv2a_gpu_d3d11_install(void)
      * every frame in software too, SYNC=all writes every one back. */
     s_be.pace = s_compare || s_sync_all ? NULL : gpu_pace;
     s_be.costs = gpu_costs;
+    s_be.indexed = s_ib && !s_compare ? s_idx_mode : 0;
     {
         const char *fsk = getenv("RECOMP_FRAME_SKIP");
         const char *lim = getenv("RECOMP_FPS_LIMIT");

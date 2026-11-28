@@ -132,6 +132,13 @@ typedef struct {
     uint32_t           stage_valid; /* ... usable when bit i is set */
     uint32_t           clip_plane_mode; /* SET_SHADER_CLIP_PLANE_MODE */
     float              fog_color[4];/* r,g,b,a */
+    /* The indexed form (only to a back end with Nv2aBackend.indexed): corner i of
+     * the triangle list is base_ex[index[i]], i < count; base_ex has base_count
+     * vertices. vertices and vertices_ex are then NULL -- or, with indexed == 2,
+     * the same corners in the old form beside it, for a check. */
+    const Nv2aVertexEx *base_ex;
+    const uint32_t     *index;
+    uint32_t            base_count;
 } Nv2aBatch;
 
 /* sync() reasons. */
@@ -188,6 +195,9 @@ typedef struct {
      * `[GPU] executor:` line prints the differences per window. */
 #define NV2A_BACKEND_COSTS 4
     void (*costs)(uint64_t out[NV2A_BACKEND_COSTS]);
+    /* 1: XF triangle batches may come in the indexed form (Nv2aBatch.index);
+     * 2: and in the old form beside it (a check). 0: never. */
+    int indexed;
 } Nv2aBackend;
 
 /* A cheap counter (TSC) both sides stamp with; 0 with RECOMP_PB_SPLIT=0. */
@@ -218,6 +228,16 @@ uint32_t nv2a_backend_texture_bytes(const Nv2aTexture *tex);
 /* Whether [va, va+bytes) is guest memory a surface may be read from and
  * written to: not the title's image, not a thread stack, not outside RAM. */
 int nv2a_backend_surface_ok(uint32_t va, uint32_t bytes);
+
+/* Run fn(arg, lo, hi) over [lo, hi) pieces of [0, n), at most `piece` each, on
+ * the executor's vertex helper threads (RECOMP_VSH_THREADS) and the caller, and
+ * return once every piece is done. For a back end's read-only loops (compares)
+ * on the thread the back end is called on, never while a batch's vertices run;
+ * with one thread, from another thread or for n <= piece: fn(arg, 0, n) here.
+ * Returns 1 when the work was shared out, 0 when it ran here in one piece
+ * (and for n == 0, where fn is not called). */
+int nv2a_backend_parallel(void (*fn)(void *arg, uint32_t lo, uint32_t hi),
+                          void *arg, uint32_t n, uint32_t piece);
 
 /* Where BACK_END_WRITE_SEMAPHORE_RELEASE (0x1D70) values land: the guest VA
  * of the semaphore the title reads GPU progress from (for XDK D3D, the

@@ -2139,6 +2139,19 @@ static Nv2aVertex *s_bverts;     /* about 5.5 MB: allocated by the first vertex 
 static Nv2aVertexEx *s_bverts_ex;
 static uint32_t   s_bcount;
 
+/* The indexed form of a batch for a back end that asks for it
+ * (Nv2aBackend.indexed): corner i of the triangle list is base_ex[s_bidx[i]],
+ * the base being s_xbe -- each distinct vertex once, at k = its number in
+ * s_xu -- followed by s_xb_extra vertices the triangles made themselves (near
+ * plane clipping). s_bk_idx: this batch goes over that way (1), or both ways
+ * for a check (2). */
+#define NV_XB_EXTRA 32768
+static Nv2aVertex *s_xbv;
+static Nv2aVertexEx *s_xbe;
+static uint32_t *s_bidx;
+static uint32_t s_xb_nu, s_xb_extra;
+static int s_bk_idx;
+
 /* What the batch being collected will be flushed as: backend_slot() hands
  * a full buffer over mid-batch, and the rest of the batch goes on. */
 static int      s_bflush_textured;
@@ -2261,6 +2274,13 @@ static void backend_flush(int textured, uint32_t kind)
     memset(&batch, 0, sizeof batch);
     batch.vertices = s_bverts;
     batch.count = s_bcount;
+    if (s_bk_idx && s_bcount) {
+        batch.base_ex = s_xbe;
+        batch.base_count = s_xb_nu + s_xb_extra;
+        batch.index = s_bidx;
+        if (s_bk_idx != 2)
+            batch.vertices = NULL;
+    }
     batch.texture = NULL;
     batch.state = &rs;
     if (textured && RS.texs[0].valid) {
@@ -2268,6 +2288,8 @@ static void backend_flush(int textured, uint32_t kind)
         batch.texture = &tex;
     }
     batch.vertices_ex = s_bverts_ex;
+    if (batch.index && s_bk_idx != 2)
+        batch.vertices_ex = NULL;
     batch.kind = kind;
     batch.textured = textured && RS.texs[0].valid;
     batch.use_rc = (uint32_t)rc_enabled();
@@ -2299,6 +2321,8 @@ static void backend_flush(int textured, uint32_t kind)
     }
     s_gpu.tris_drawn += s_bcount / 3;
     s_bcount = 0;
+    if (s_bk_idx)
+        s_xb_extra = 0;     /* the indices are used; the distinct vertices stay */
     if (!empty)
         note_drawn();
 }
@@ -3057,8 +3081,12 @@ void nv2a_pb_exec_sync(void)
 /* What the back end gets for each vertex a batch runs (xf_to_backend), made
  * right after its vertex program, on the thread that ran it: s_xbv/s_xbe at
  * the position of the first use of a vertex, as s_xf. s_xb_on while a batch
- * for a back end is being shared out; s_xb_n entries are good. The triangles
- * then copy 160 bytes a corner instead of converting it, and they point at
+ * for a back end is being shared out; s_xb_n entries are good. s_xbv/s_xbe are
+ * indexed by k, the vertex's number among the ones that ran (s_xu[k] is its
+ * position, s_xk[position] gives k back), and hold NV_XB_EXTRA entries more for
+ * the vertices the triangles make. A triangle for a back end that takes the
+ * old form copies 160 bytes a corner from them instead of converting it; one
+ * for the indexed form writes the corner's k. Either way the corner points at
  * the first use of a vertex (xf_at), so the cache below hits at that position. */
 static Nv2aVshOutput *s_xf;     /* about 7 MB, so allocated by the first batch that
                                  * transforms rather than carried in every build that
@@ -3071,8 +3099,7 @@ static inline const Nv2aVshOutput *xf_at(uint32_t i)
 {
     return &s_xf[s_xf_mapped ? s_xsrc[i] : i];
 }
-static Nv2aVertex *s_xbv;
-static Nv2aVertexEx *s_xbe;
+static uint32_t *s_xk;          /* first-use position -> its number k in s_xu (s_xbv/s_xbe index) */
 static int s_xb_on;
 static uint32_t s_xb_n;
 static float s_xb_su, s_xb_sv;
@@ -3137,6 +3164,41 @@ static void raster_xf_triangle(const Nv2aVshOutput *va, const Nv2aVshOutput *vb,
             return;
         }
     }
+    if (backend_draws() && !s_xf_off && s_bk_idx) {
+        /* The indexed form: a corner is the number of its vertex in the
+         * base. A vertex that is one of the batch's own was converted already
+         * by the thread that ran it (number s_xk[i]); one the triangles made
+         * (near-plane clipping) is converted here, behind the base. */
+        Nv2aVertex *o = NULL;
+        int j;
+
+        if (s_bcount + 3 > NV_BACKEND_MAX_VERTS || s_xb_extra + 3 > NV_XB_EXTRA)
+            backend_flush(s_bflush_textured, s_bflush_kind);
+        if (s_bk_idx == 2)
+            o = backend_slot();
+        for (j = 0; j < 3; j++) {
+            uintptr_t d = (uintptr_t)v[j] - (uintptr_t)s_xf;
+            uint32_t i = (uint32_t)(d / sizeof *s_xf), ix;
+
+            if (s_xb_on && s_xf && (uintptr_t)v[j] >= (uintptr_t)s_xf
+                && d % sizeof *s_xf == 0 && i < s_xb_n) {
+                ix = s_xk[i];
+                s_xb_hits++;
+            } else {
+                float bsu, bsv;
+                ix = s_xb_nu + s_xb_extra++;
+                backend_tex_scale(&bsu, &bsv);
+                xf_to_backend(v[j], bsu, bsv, &s_xbv[ix], &s_xbe[ix]);
+            }
+            s_bidx[s_bcount + j] = ix;
+            /* The check's old form is made afresh from the triangle's own
+             * vertex, not copied from the base it is checked against. */
+            if (o)
+                backend_from_xf(v[j], &o[j]);
+        }
+        s_bcount += 3;
+        return;
+    }
     if (backend_draws() && !s_xf_off) {        /* a back end rasterises */
         Nv2aVertex *o = backend_slot();
         if (o) {
@@ -3150,7 +3212,7 @@ static void raster_xf_triangle(const Nv2aVshOutput *va, const Nv2aVshOutput *vb,
 
                 if (s_xb_on && s_xf && (uintptr_t)v[j] >= (uintptr_t)s_xf
                     && d % sizeof *s_xf == 0 && i < s_xb_n) {
-                    uint32_t src = s_xsrc[i];
+                    uint32_t src = s_xk[i];
                     o[j] = s_xbv[src];
                     s_bverts_ex[&o[j] - s_bverts] = s_xbe[src];
                     s_xb_hits++;
@@ -3459,11 +3521,11 @@ static int s_vsh_threads = -1;
 static int s_vsh_min_par = -1;
 static uint32_t *s_xu;          /* positions in the batch whose vertex runs */
 
-/* The back end's form of the vertex just run at position p (see s_xbv). */
-static void xb_convert(uint32_t p)
+/* The back end's form of the vertex just run, number k of s_xu (see s_xbv). */
+static void xb_convert(uint32_t k)
 {
     if (s_xb_on)
-        xf_to_backend(&s_xf[p], s_xb_su, s_xb_sv, &s_xbv[p], &s_xbe[p]);
+        xf_to_backend(&s_xf[s_xu[k]], s_xb_su, s_xb_sv, &s_xbv[k], &s_xbe[k]);
 }
 
 static int vsh_threads(void)
@@ -3636,7 +3698,7 @@ static int transform_packet(const uint32_t *xu, uint32_t n, int verify)
         packet_verify((const float (*)[NV2A_VSH_INPUTS][4])in, n, out);
     for (l = 0; l < n; l++) {
         vertex_post(out[l]);
-        xb_convert(xu[l]);
+        xb_convert((uint32_t)(&xu[l] - s_xu));
     }
     return 1;
 }
@@ -3655,6 +3717,10 @@ static struct {
     uint32_t chunk;             /* entries a thread takes at a time (set with the job) */
     unsigned int csr;           /* the executor's MXCSR */
     int batch, verify;          /* packets of NV2A_VSH_LANES; check them (set with the job) */
+    /* fn set: a back end's job (nv2a_backend_parallel), not vertices. */
+    void (*fn)(void *, uint32_t, uint32_t);
+    void *arg;
+    DWORD owner;                /* the thread that first started the helpers: the executor */
 } s_vp;
 
 /* on_exec: the executor is the caller (it alone counts the vertices it runs). */
@@ -3663,6 +3729,13 @@ static void vp_run(int on_exec)
     LONG c;
     LONG chunk = (LONG)s_vp.chunk;
 
+    if (s_vp.fn) {
+        while ((c = InterlockedExchangeAdd(&s_vp.next, chunk)) < (LONG)s_vp.count) {
+            uint32_t e = (uint32_t)c + (uint32_t)chunk;
+            s_vp.fn(s_vp.arg, (uint32_t)c, e > s_vp.count ? s_vp.count : e);
+        }
+        return;                 /* verts_exec counts vertices only */
+    }
     while ((c = InterlockedExchangeAdd(&s_vp.next, chunk)) < (LONG)s_vp.count) {
         uint32_t k, e = (uint32_t)c + (uint32_t)chunk;
         if (e > s_vp.count)
@@ -3682,7 +3755,7 @@ static void vp_run(int on_exec)
             if (!transform_vertex(s_gpu.idx[p], &s_xf[p]))
                 s_vp.failed = 1;
             else
-                xb_convert(p);
+                xb_convert(k);
         }
     }
 }
@@ -3719,6 +3792,64 @@ static void vp_quiet(void)
     while (s_vp.active)
         YieldProcessor();
 }
+
+/* The helper threads, created on first use (up to RECOMP_VSH_THREADS - 1).
+ * Returns how many run. */
+static int vp_start(void)
+{
+    if (!s_vp.owner)
+        s_vp.owner = GetCurrentThreadId();
+    while (s_vp.started < vsh_threads() - 1) {
+        HANDLE h = CreateThread(NULL, 0, vsh_worker, NULL, 0, NULL);
+        if (!h)
+            break;
+        CloseHandle(h);
+        s_vp.started++;
+    }
+    return s_vp.started;
+}
+
+/* Why: on the Deck the target compares are bound by memory, which several
+ * cores read 2-3 times faster than one; the helpers wait for the next batch
+ * anyway while the back end runs. */
+int nv2a_backend_parallel(void (*fn)(void *arg, uint32_t lo, uint32_t hi),
+                          void *arg, uint32_t n, uint32_t piece)
+{
+    if (!n)
+        return 0;
+    if (!piece)
+        piece = 1;
+    /* Not the executor's thread: serial, and the pool is not started from it. */
+    if (n <= piece || vsh_threads() <= 1
+        || (s_vp.owner && GetCurrentThreadId() != s_vp.owner) || !vp_start()
+        || GetCurrentThreadId() != s_vp.owner) {
+        fn(arg, 0, n);
+        return 0;
+    }
+    InterlockedIncrement(&s_vp.gen);                    /* odd: setting up */
+    vp_quiet();
+    s_vp.count = n;
+    s_vp.chunk = piece;
+    s_vp.next = 0;
+    s_vp.fn = fn;
+    s_vp.arg = arg;
+    s_vp.csr = _mm_getcsr();
+    InterlockedIncrement(&s_vp.gen);                    /* even: open */
+    WakeByAddressAll((PVOID)&s_vp.gen);
+    vp_run(1);
+    vp_quiet();
+    s_vp.fn = NULL;
+    return 1;
+}
+#else
+int nv2a_backend_parallel(void (*fn)(void *arg, uint32_t lo, uint32_t hi),
+                          void *arg, uint32_t n, uint32_t piece)
+{
+    (void)piece;
+    if (n)
+        fn(arg, 0, n);
+    return 0;
+}
 #endif
 
 /* Run the vertices s_xu names, into s_xf at their positions. 0 if one could
@@ -3738,7 +3869,7 @@ static int transform_batch(uint32_t nu)
      * whether there is one to run at all is answered once. */
     if (!transform_vertex(s_gpu.idx[s_xu[0]], &s_xf[s_xu[0]]))
         return 0;
-    xb_convert(s_xu[0]);
+    xb_convert(0);
     s_gpu.verts_run += nu;
     {
         int b = nu <= 32 ? 0 : nu <= 64 ? 1 : nu <= 128 ? 2 : nu <= 256 ? 3 : nu <= 512 ? 4 : 5;
@@ -3747,15 +3878,8 @@ static int transform_batch(uint32_t nu)
     }
     s_gpu.verts_exec++;                                 /* the first, above */
 #if defined(NV_VSH_POOL)
-    if (nu > (uint32_t)vsh_min_parallel()) {
-        while (s_vp.started < vsh_threads() - 1) {
-            HANDLE h = CreateThread(NULL, 0, vsh_worker, NULL, 0, NULL);
-            if (!h)
-                break;
-            CloseHandle(h);
-            s_vp.started++;
-        }
-    }
+    if (nu > (uint32_t)vsh_min_parallel())
+        vp_start();
     if (nu > (uint32_t)vsh_min_parallel() && s_vp.started) {
         uint32_t ch = (nu + 4u * (uint32_t)vsh_threads() - 1u) / (4u * (uint32_t)vsh_threads());
         uint64_t sp0 = nv2a_backend_ticks(), sp1, sp2;
@@ -3802,7 +3926,7 @@ static int transform_batch(uint32_t nu)
         for (k = 1; k < nu; k++) {
             if (!transform_vertex(s_gpu.idx[s_xu[k]], &s_xf[s_xu[k]]))
                 return 0;
-            xb_convert(s_xu[k]);
+            xb_convert(k);
         }
         s_split_t.alone += nv2a_backend_ticks() - sp0;
     }
@@ -4005,7 +4129,7 @@ static void raster_batch_program(void)
     uint32_t xf_nruns = n;
     uint64_t sp_tri0 = 0, sp_back0 = 0;            /* split: the triangle walk */
 
-    RS.zclip_min = reg_f(0x0394);                /* SET_CLIP_MIN */
+    RS.zclip_min = reg_f(0x0394);                  /* SET_CLIP_MIN */
     RS.zclip_max = reg_f(0x0398);                  /* SET_CLIP_MAX */
     RS.zclip_on = RS.zclip_max > RS.zclip_min;
     s_xf_mapped = 0;
@@ -4016,6 +4140,8 @@ static void raster_batch_program(void)
     if (!s_xu && !(s_xu = (uint32_t *)calloc(NV_MAX_INDICES, sizeof *s_xu)))
         return;
     if (!s_xsrc && !(s_xsrc = (uint32_t *)calloc(NV_MAX_INDICES, sizeof *s_xsrc)))
+        return;
+    if (!s_xk && !(s_xk = (uint32_t *)calloc(NV_MAX_INDICES, sizeof *s_xk)))
         return;
     {
         /* A vertex an index list names twice is transformed once: what it
@@ -4052,14 +4178,18 @@ static void raster_batch_program(void)
                     continue;
                 }
                 s_xsrc[i] = i;
+                s_xk[i] = nu;
                 s_xu[nu++] = i;
                 vc[slot].idx = ix;
                 vc[slot].pos = i;
                 vc[slot].gen = gen;
             }
             /* The back end's form of each vertex made along the way. */
-            if (backend_draws() && (s_xbv || (s_xbv = (Nv2aVertex *)calloc(NV_MAX_INDICES, sizeof *s_xbv)))
-                && (s_xbe || (s_xbe = (Nv2aVertexEx *)calloc(NV_MAX_INDICES, sizeof *s_xbe)))) {
+            s_xb_nu = nu;
+            s_xb_extra = 0;
+            if (backend_draws()
+                && (s_xbv || (s_xbv = (Nv2aVertex *)calloc(NV_MAX_INDICES + NV_XB_EXTRA, sizeof *s_xbv)))
+                && (s_xbe || (s_xbe = (Nv2aVertexEx *)calloc(NV_MAX_INDICES + NV_XB_EXTRA, sizeof *s_xbe)))) {
                 backend_tex_scale(&s_xb_su, &s_xb_sv);
                 s_xb_n = n;
                 s_xb_on = 1;
@@ -4099,6 +4229,18 @@ static void raster_batch_program(void)
     }
 transformed:
     xf_set_viewport();
+    /* Why the indexed form: a corner copied 156 bytes here and the D3D11 back
+     * end uploaded 128 bytes for it; now a distinct vertex goes over once and
+     * a corner is a 4-byte index. The vertex stream is the same, in the same
+     * order, so the picture is. Points, polygon offset (it moves the corners of
+     * a triangle), a back end that compares and the one-thread path (no
+     * s_xb_on) keep the old form. */
+    s_bk_idx = 0;
+    if (backend_draws() && s_backend->indexed && s_xb_on && !backend_shadow()
+        && s_gpu.prim >= NV_PRIM_TRIANGLES && s_gpu.prim <= NV_PRIM_POLYGON
+        && !s_reg[NV097_SET_POLY_OFFSET_FILL_ENABLE / 4]
+        && (s_bidx || (s_bidx = (uint32_t *)calloc(NV_BACKEND_MAX_VERTS, sizeof *s_bidx))))
+        s_bk_idx = s_backend->indexed;
     {
         const VertexAttr *tc = texcoord_attr();
         /* A point sprite's texture coordinates come from the rasteriser, not
@@ -4235,6 +4377,7 @@ transformed:
                 backend_flush(!s_xf_no_tex, NV2A_BATCH_XF);
                 s_bk_send_empty = 0;
                 s_xb_on = 0;
+                s_bk_idx = 0;
                 return;
             }
             s_xf_off = 1;                /* compare: software draws it, the GPU does not get it */
@@ -4289,6 +4432,7 @@ transformed:
     if (backend_draws())
         backend_flush(!s_xf_no_tex, NV2A_BATCH_XF);
     s_xb_on = 0;
+    s_bk_idx = 0;
     s_xf_off = 0;
 }
 

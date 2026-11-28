@@ -33,6 +33,13 @@
  *   guest RAM instead of a swap chain on it;
  *   RECOMP_GPU_RASTER_PRESENT_DUMP=<prefix> -- every
  *   RECOMP_GPU_RASTER_PRESENT_DUMP_EVERY-th (default 30) shown frame as BMP.
+ * RECOMP_GPU_RASTER_TAKEN_PAR=0 -- a big dirty target's compare against guest
+ *   RAM (rt_taken) on the executor thread, not cut into rows on the vertex
+ *   helper threads.
+ * RECOMP_GPU_RASTER_INDEXED=0 -- a batch's corners uploaded in full, not each
+ *   distinct vertex once and an index per corner.
+ * RECOMP_GPU_RASTER_INDEXED_VERIFY=1 -- a diagnostic: both forms are handed
+ *   over and every corner compared (`check N corners, D differ` in `[GPURAST]`).
  * RECOMP_GPU_PROF=<secs>[,stats][,flatps] -- a timestamp profile of the GPU
  *   work per frame, by pass and target (nv2a_gpu_prof.c).
  * RECOMP_GPU_RASTER_PSCHECK=<ref.hlsl>[,<every>] -- every <every>-th
