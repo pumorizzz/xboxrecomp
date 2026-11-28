@@ -438,7 +438,11 @@ Two more steps took the readback out of the frame altogether:
   other marks. The line after `[GPURAST]`, `[GPURAST] epochs N (methods, scan
   ends, flips); compared: taken ... check ... ; hashed: textures ... frame skip
   ...; order syncs kept N; stale (verify on|off): textures, targets, taken`,
-  counts per 10 s window. `[GPU] ... fps` is unchanged.
+  counts per 10 s window. `[GPU] ... fps` is unchanged. The line before them,
+  `[GPU] vertex transform: R run, T of them on N threads; C in batches that
+  write constants; V in packets of 4` (and `; packet check: ...` with
+  `RECOMP_VSH_BATCH_VERIFY=1`), counts the vertex programs run, see "Vertex
+  programs four at a time".
 - **GPU profile.** `RECOMP_GPU_PROF=<secs>[,stats][,flatps]` (`nv2a_gpu_prof.c`,
   off by default: then each hook is one test of a flag and no query is made)
   prints every `<secs>` where the GPU's time per frame goes. The back end marks
@@ -666,6 +670,37 @@ On a Steam Deck (Proton, the whole Tutorial of Fallout: BoS): executor work
 9.0 ms a flip (p90 12.4, the busiest window 13.6) against ~15.8 before, 10 s
 windows below 58 fps 25 of 55 -> 1 of 55; the helpers 34-36 % busy each.
 
+**Vertex programs four at a time.** After the threads the interpreter itself
+was most of a heavy Carbon frame (Matron with the Mayor, the pull-back from
+Ruby's dialog: 30-48 thousand runs a flip, executor 18-26 ms on a Deck, about
+`2.19 + 0.497 x thousand runs` ms at six threads). `nv2a_vsh_run4` runs one
+decoded instruction for up to four vertices at once: a register is four
+`__m128`, one per component, a lane is a vertex (structure of arrays), so
+field decoding, the `switch` and the source reads are shared by four and the
+arithmetic is dense. Every lane does what `nv2a_vsh_run` does for its vertex,
+the same float operations in the same order, bit for bit (`tests/nv2a_vsh`,
+every op, swizzle, mask, a0 and special value; `tests/nv2a_vsh_threads`, t13-t16).
+What it follows is the scalar machine code, not the C source: MAX is
+`maxps(a, b)` (the compiler's `a >= b ? a : b`, which differs on +0/-0 pairs),
+MUL/MAD are `b * a` behind the zero rule, DP3 adds `(y + x) + z`. The one
+thing not promised is the payload of a NaN that comes out of two NaN operands
+(x86 returns the first operand's; the compiler picks the order, and the game's
+and the test's scalar builds already differ): a NaN comes out NaN, the
+executor drops a NaN position, the picture does not depend on it. EXP, LOG
+and LIT call the scalar `run_ilu` lane by lane (libm has no SSE form); RCP,
+RCC and RSQ are vector divides with the scalar's clamps. A program that
+writes constants (CXT_WRITE_EN), one thread (`RECOMP_VSH_THREADS=1`) and the
+fixed-function path stay one by one, in order. The helpers take their chunk
+(a whole number of packets, 8..32 vertices) as packets, the executor runs a
+small batch (up to `RECOMP_VSH_MIN_PARALLEL`) the same way, the batch's first
+vertex still alone (it decodes a changed program). `RECOMP_VSH_BATCH=0` puts
+the one-by-one path back; `RECOMP_VSH_BATCH_VERIFY=1` reruns each packet's
+lanes one by one and counts the vertices whose words differ (`packet check: N vertices,
+D differ, P NaN payload only` at the end of the `[GPU] vertex transform:`
+line, which also gives `V in packets of 4`). On the test machine a ~20
+instruction lit-model program: 400 ns a vertex scalar, 85 ns in packets
+(`nv2a-vsh-bench`, x4.7).
+
 **Draws off the clip rectangle.** Neither rasteriser can write a pixel
 outside `SET_SURFACE_CLIP_*` (`RS.clip_*`, in real, anti-aliased pixels): the
 software one's box, the back end's scissor; the executor does not model
@@ -737,6 +772,8 @@ frames Carbon compares at 0.00–0.02%.
 | `RECOMP_VSH_THREADS=<n>` | threads that run a batch's vertex programs, the executor included (default half the logical processors, at most 16; the port's Steam Deck kit sets 6 in its `fobos.ini`); `1` runs every vertex on the executor thread |
 | `RECOMP_XF_OFFCLIP=0` | a triangle batch wholly off the surface's clip rectangle is handed to the back end after all (default: not, when its last call was an XF draw to the same colour surface and depth buffer; see "Draws off the clip rectangle") |
 | `RECOMP_FRAME_SKIP_FORECAST=rate` | `RECOMP_FRAME_SKIP=auto`: the forecast of the next window always from the presenter's rate and credit, as before (default: only while the presenter or the GPU held a flip back within the last 64) |
+| `RECOMP_VSH_BATCH=0` | every vertex program runs one vertex at a time (`nv2a_vsh_run`), as before the packets; default: packets of four on the helper threads and for a small batch on the executor (not with one thread, not under CXT_WRITE_EN) |
+| `RECOMP_VSH_BATCH_VERIFY=1` | diagnostics: each packet's lanes are run again one by one and compared word for word (a NaN against a NaN is only counted); `[GPU] vertex transform:` gets `packet check: N vertices, D differ, P NaN payload only` and the first differing words are printed as `[VSH] packet check: lane ...`. Unset: off |
 | `RECOMP_VSH_MIN_PARALLEL=<n>` | a batch with more than `n` unique vertices to run is shared out over the threads, a smaller one stays on the executor (default 64; `256` is the old cut-off) |
 | `RECOMP_GPU_RASTER_EPOCH=method` | the D3D11 back end ends an epoch at every executor method that drains the pipeline, as before the epoch rule (see "Epochs"); unset: only where the title can see the GPU's progress |
 | `RECOMP_GPU_RASTER_EPOCH_VERIFY=1` | diagnostics: the back end looks again at guest RAM it trusts within an epoch and counts a texture, a clean target or a dirty target that changed (`stale textures / targets / taken` in `[GPURAST] epochs`); it changes nothing. Unset: off |

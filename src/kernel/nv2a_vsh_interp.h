@@ -5,7 +5,8 @@
  * in screen space. A title running vertex programs -- every 3D scene on the
  * Xbox -- sends model-space positions and lets the GPU transform them, so
  * those batches were counted and skipped. This runs the uploaded program on
- * the CPU, one vertex at a time, and hands back the outputs the rasteriser
+ * the CPU, one vertex at a time (nv2a_vsh_run) or up to four at once, one SSE
+ * lane each (nv2a_vsh_run4), and hands back the outputs the rasteriser
  * needs.
  *
  * Programs and constants arrive through the pushbuffer exactly as the GPU
@@ -53,6 +54,15 @@ int  nv2a_vsh_writes_constants(void);
  * FINAL flag within program memory), which the caller treats as "cannot
  * transform this batch" rather than drawing garbage. */
 int  nv2a_vsh_run(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out);
+
+#define NV2A_VSH_LANES 4
+/* Run the program on n vertices (1..NV2A_VSH_LANES) at once: in[l] and *out[l]
+ * are vertex l's, each lane computing exactly what nv2a_vsh_run computes for
+ * it (the same float operations in the same order; MXCSR the caller's).
+ * out[l] for l >= n is not touched. Returns 0 as nv2a_vsh_run does (no program).
+ * With CXT_WRITE_EN the lanes run one by one, in order, through nv2a_vsh_run. */
+int  nv2a_vsh_run4(const float in[][NV2A_VSH_INPUTS][4], uint32_t n,
+                   Nv2aVshOutput *const out[]);
 
 /* Direct access, for the self-test. */
 void nv2a_vsh_set_constant(uint32_t index, const float v[4]);

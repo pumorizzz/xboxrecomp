@@ -37,6 +37,13 @@
 #include <emmintrin.h>
 #define VSH_SSE 1
 #endif
+#if defined(_MSC_VER)
+#define VSH_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__)
+#define VSH_NOINLINE __attribute__((noinline))
+#else
+#define VSH_NOINLINE
+#endif
 
 static uint32_t s_program[NV2A_VSH_SLOTS][4];
 static float    s_const[NV2A_VSH_CONSTANTS][4];
@@ -232,6 +239,24 @@ typedef struct {
 static DecIns   s_dec[NV2A_VSH_SLOTS];
 static uint32_t s_dec_n;                /* instructions up to and with FINAL; 0 none */
 
+/* What the packet path (nv2a_vsh_run4) needs beyond DecIns, decoded with it. */
+#define PK_NONE 0xFF
+#define PK_TOC  0xFE                    /* output to c[] (CXT_WRITE_EN only) */
+typedef struct {
+    uint8_t need;      /* bit k: source k is read by the ops (pure reads: skipping the rest is exact) */
+    uint8_t sel[3];    /* temp source: 0..11 R, 12 oPos; reg 13..15 -> 0 (read_src) */
+    uint8_t mac_t;     /* MAC temp target 0..12, PK_NONE: mac 0 or 13, mask 0, tdst 13..15 */
+    uint8_t ilu_t;     /* ILU temp target (mac ? 1 : tdst), same mapping */
+    uint8_t out_t;     /* output: 0 oPos, 1..12 o[], PK_TOC c[], PK_NONE none (omask 0 or oaddr >= 13) */
+} DecPk;
+static DecPk    s_pk[NV2A_VSH_SLOTS];
+static uint16_t s_dec_inmask;           /* inputs some source reads (mux 2), to transpose */
+
+static uint8_t pk_temp_target(uint32_t t)
+{
+    return t == 12 ? 12 : (t < 12 ? (uint8_t)t : PK_NONE);
+}
+
 static void decode_src(const uint32_t *ins, int which, DecSrc *d)
 {
     uint32_t swz;
@@ -262,6 +287,7 @@ static void decode_program(void)
 
     s_dec_stale = 0;
     s_dec_n = 0;
+    s_dec_inmask = 0;
     for (s = s_start_slot; s < NV2A_VSH_SLOTS; s++, n++) {
         const uint32_t *ins = s_program[s];
         DecIns *d = &s_dec[n];
@@ -279,6 +305,30 @@ static void decode_program(void)
         d->final = (uint8_t)field(ins, 3, 0, 1);
         for (k = 0; k < 3; k++)
             decode_src(ins, k, &d->src[k]);
+        {
+            DecPk *p = &s_pk[n];
+            uint32_t m = d->mac;
+
+            p->need = 0;
+            if (m)
+                p->need |= 1;
+            if (m == 2 || (m >= 4 && m <= 12))
+                p->need |= 2;
+            if (m == 3 || m == 4 || d->ilu)
+                p->need |= 4;
+            for (k = 0; k < 3; k++) {
+                const DecSrc *sd = &d->src[k];
+                p->sel[k] = sd->reg == 12 ? 12 : (sd->reg < 12 ? sd->reg : 0);
+                if (sd->mux == 2)
+                    s_dec_inmask |= (uint16_t)(1u << sd->in);
+            }
+            p->mac_t = (!m || m == 13 || !d->mac_mask) ? PK_NONE : pk_temp_target(d->tdst);
+            p->ilu_t = (!d->ilu || !d->ilu_mask) ? PK_NONE
+                     : pk_temp_target(m ? 1u : d->tdst);
+            p->out_t = !d->omask ? PK_NONE
+                     : (!d->out_reg ? PK_TOC
+                     : (d->oaddr == 0 ? 0 : (d->oaddr < 13 ? d->oaddr : PK_NONE)));
+        }
         if (d->final) {
             s_dec_n = n + 1;
             return;
@@ -383,7 +433,9 @@ static vec4 run_mac(uint32_t op, vec4 a, vec4 b, vec4 c, int *a0)
     return r;
 }
 
-static vec4 run_ilu(uint32_t op, vec4 c)
+/* Not inlined: the packet path calls this same body for EXP, LOG and LIT, so
+ * both paths run one copy of libm's floor/exp2/log2/pow. */
+static VSH_NOINLINE vec4 run_ilu(uint32_t op, vec4 c)
 {
     float x = c.v[0];
     vec4 r = c;
@@ -429,19 +481,15 @@ static vec4 run_ilu(uint32_t op, vec4 c)
     return r;
 }
 
-int nv2a_vsh_run(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out)
-{
-    static int dump = -1;
-    static uint32_t dumped[16];
-    static int ndumped;
-    vec4 temp[12], opos;
-    float outregs[13][4];
-    int a0 = 0;
-    uint32_t s;
+static int      s_dump = -1;
+static uint32_t s_dumped[16];
+static int      s_ndumped;
 
-    if (dump < 0)
-        dump = getenv("RECOMP_VSH_DUMP") != NULL;
-    if (dump && ndumped < 16) {
+static void vsh_dump_new_program(void)
+{
+    if (s_dump < 0)
+        s_dump = getenv("RECOMP_VSH_DUMP") != NULL;
+    if (s_dump && s_ndumped < 16) {
         /* By content: titles reload different programs into the same slot. */
         uint32_t h = 2166136261u, t;
         int i, seen = 0;
@@ -451,13 +499,23 @@ int nv2a_vsh_run(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out)
             if (field(s_program[t], 3, 0, 1))
                 break;
         }
-        for (i = 0; i < ndumped; i++)
-            if (dumped[i] == h) seen = 1;
+        for (i = 0; i < s_ndumped; i++)
+            if (s_dumped[i] == h) seen = 1;
         if (!seen) {
-            dumped[ndumped++] = h;
+            s_dumped[s_ndumped++] = h;
             dump_program(s_start_slot);
         }
     }
+}
+
+int nv2a_vsh_run(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out)
+{
+    vec4 temp[12], opos;
+    float outregs[13][4];
+    int a0 = 0;
+    uint32_t s;
+
+    vsh_dump_new_program();
 
     memset(temp, 0, sizeof temp);
     memset(&opos, 0, sizeof opos);
@@ -521,4 +579,292 @@ int nv2a_vsh_run(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out)
         }
     }
     return 0;
+}
+
+/* ---- four vertices at once ------------------------------------------------ */
+
+#ifdef VSH_SSE
+/* One vertex program over up to four vertices, structure of arrays: a register
+ * is four __m128, one per component, lane = vertex. Every lane does exactly
+ * the float operations nv2a_vsh_run does for its vertex, in the same order, so
+ * the results are bit for bit the same (but for the payload of a NaN that comes
+ * out of two NaN operands, which x86 takes from whichever operand the compiler
+ * put first, and even the two scalar builds disagree on that). Details that
+ * follow the scalar machine code and not its C source:
+ *  - MUL/MAD: b * a, the zero rule by compare masks, as mul4_hw;
+ *  - MAX: MSVC compiles `a >= b ? a : b` as maxps(a, b), which is a > b ? a : b
+ *    -- the two differ only on +0/-0 pairs, and the packet does what the scalar
+ *    binary does (tests/nv2a_vsh batch test catches a change);
+ *  - EXP, LOG, LIT call the scalar run_ilu lane by lane (libm, no SSE form);
+ *  - with CXT_WRITE_EN one vertex's run changes the next one's constants, so
+ *    the lanes run one by one in order through nv2a_vsh_run;
+ *  - MXCSR (FTZ/DAZ) is the caller's, as for the scalar path. */
+typedef struct { __m128 c[4]; } V4;
+
+#define VSH_SIGN  _mm_set1_ps(-0.0f)
+#define VSH_ABS   _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF))
+
+static void pk_read(const DecSrc *d, uint8_t sel, const V4 *t, const V4 *vin,
+                    const int a0[4], V4 *r)
+{
+    int k;
+
+    if (d->mux == 1 || d->mux == 2) {
+        const V4 *s = d->mux == 1 ? &t[sel] : &vin[d->in];
+        for (k = 0; k < 4; k++)
+            r->c[k] = s->c[d->sw[k]];
+    } else if (!d->rel) {
+        int ci = d->ci;
+        if (ci >= NV2A_VSH_CONSTANTS)
+            ci = 0;
+        for (k = 0; k < 4; k++)
+            r->c[k] = _mm_set1_ps(s_const[ci][d->sw[k]]);
+    } else {
+        int ci[4], l;
+        for (l = 0; l < 4; l++) {
+            /* Wraps like the scalar int addition. */
+            ci[l] = (int)((uint32_t)d->ci + (uint32_t)a0[l]);
+            if (ci[l] < 0 || ci[l] >= NV2A_VSH_CONSTANTS)
+                ci[l] = 0;
+        }
+        for (k = 0; k < 4; k++) {
+            int w = d->sw[k];
+            r->c[k] = _mm_setr_ps(s_const[ci[0]][w], s_const[ci[1]][w],
+                                  s_const[ci[2]][w], s_const[ci[3]][w]);
+        }
+    }
+    if (d->neg)
+        for (k = 0; k < 4; k++)
+            r->c[k] = _mm_xor_ps(r->c[k], VSH_SIGN);
+}
+
+static __m128 pk_mul_hw(__m128 x, __m128 y)
+{
+    __m128 zero = _mm_or_ps(_mm_cmpeq_ps(y, _mm_setzero_ps()),
+                            _mm_cmpeq_ps(x, _mm_setzero_ps()));
+    return _mm_andnot_ps(zero, _mm_mul_ps(y, x));
+}
+
+static void pk_mac(uint32_t op, const V4 *a, const V4 *b, const V4 *c, V4 *r,
+                   int a0[4], uint32_t n)
+{
+    const __m128 one = _mm_set1_ps(1.0f);
+    __m128 s;
+    int k;
+
+    *r = *a;
+    switch (op) {
+    case 2: for (k = 0; k < 4; k++) r->c[k] = pk_mul_hw(a->c[k], b->c[k]); break;
+    case 3: for (k = 0; k < 4; k++) r->c[k] = _mm_add_ps(a->c[k], c->c[k]); break;
+    case 4: for (k = 0; k < 4; k++)
+                r->c[k] = _mm_add_ps(pk_mul_hw(a->c[k], b->c[k]), c->c[k]);
+            break;
+    case 5: case 6: case 7:
+        s = _mm_add_ps(_mm_mul_ps(b->c[1], a->c[1]), _mm_mul_ps(b->c[0], a->c[0]));
+        s = _mm_add_ps(s, _mm_mul_ps(b->c[2], a->c[2]));
+        if (op == 6)
+            s = _mm_add_ps(s, b->c[3]);
+        else if (op == 7)
+            s = _mm_add_ps(s, _mm_mul_ps(b->c[3], a->c[3]));
+        for (k = 0; k < 4; k++) r->c[k] = s;
+        break;
+    case 8:                                                 /* dst */
+        r->c[0] = one;
+        r->c[1] = _mm_mul_ps(b->c[1], a->c[1]);
+        r->c[2] = a->c[2];
+        r->c[3] = b->c[3];
+        break;
+    case 9:  for (k = 0; k < 4; k++) r->c[k] = _mm_min_ps(a->c[k], b->c[k]); break;
+    case 10: for (k = 0; k < 4; k++) r->c[k] = _mm_max_ps(a->c[k], b->c[k]); break;
+    case 11: for (k = 0; k < 4; k++)
+                 r->c[k] = _mm_and_ps(_mm_cmplt_ps(a->c[k], b->c[k]), one);
+             break;
+    case 12: for (k = 0; k < 4; k++)
+                 r->c[k] = _mm_and_ps(_mm_cmple_ps(b->c[k], a->c[k]), one);
+             break;
+    case 13: {                                              /* arl */
+        float ax[4];
+        uint32_t l;
+        _mm_storeu_ps(ax, a->c[0]);
+        for (l = 0; l < n; l++)
+            a0[l] = (int)floorf(ax[l] + 0.001f);
+        break;
+    }
+    default: break;                                         /* mov, 14, 15 */
+    }
+}
+
+static __m128 pk_sel(__m128 m, __m128 a, __m128 b)
+{
+    return _mm_or_ps(_mm_and_ps(m, a), _mm_andnot_ps(m, b));
+}
+
+static void pk_ilu(uint32_t op, const V4 *c, V4 *r, uint32_t n)
+{
+    const __m128 one = _mm_set1_ps(1.0f), zero = _mm_setzero_ps();
+    __m128 x = c->c[0], f;
+    int k;
+
+    switch (op) {
+    case 1: *r = *c; return;
+    case 2: {                                               /* rcp */
+        __m128 z = _mm_cmpeq_ps(x, zero);
+        f = pk_sel(z, _mm_set1_ps(INFINITY), _mm_div_ps(one, x));
+        break;
+    }
+    case 3: {                                               /* rcc */
+        __m128 m, ng;
+        f = _mm_div_ps(one, x);
+        m = _mm_cmplt_ps(_mm_and_ps(f, VSH_ABS), _mm_set1_ps(5.42101e-20f));
+        ng = _mm_cmplt_ps(f, zero);
+        f = pk_sel(m, pk_sel(ng, _mm_set1_ps(-5.42101e-20f), _mm_set1_ps(5.42101e-20f)), f);
+        m = _mm_cmpgt_ps(_mm_and_ps(f, VSH_ABS), _mm_set1_ps(1.884467e19f));
+        ng = _mm_cmplt_ps(f, zero);
+        f = pk_sel(m, pk_sel(ng, _mm_set1_ps(-1.884467e19f), _mm_set1_ps(1.884467e19f)), f);
+        break;
+    }
+    case 4:                                                 /* rsq */
+        f = _mm_div_ps(one, _mm_sqrt_ps(_mm_and_ps(x, VSH_ABS)));
+        break;
+    case 5: case 6: case 7: {                               /* exp, log, lit */
+        float cc[4][4], rr[4][4];
+        uint32_t l;
+        for (k = 0; k < 4; k++) {
+            _mm_storeu_ps(cc[k], c->c[k]);
+            _mm_storeu_ps(rr[k], zero);
+        }
+        for (l = 0; l < n; l++) {
+            vec4 v, o;
+            for (k = 0; k < 4; k++) v.v[k] = cc[k][l];
+            o = run_ilu(op, v);
+            for (k = 0; k < 4; k++) rr[k][l] = o.v[k];
+        }
+        for (k = 0; k < 4; k++) r->c[k] = _mm_loadu_ps(rr[k]);
+        return;
+    }
+    default:
+        for (k = 0; k < 4; k++) r->c[k] = zero;
+        return;
+    }
+    for (k = 0; k < 4; k++) r->c[k] = f;
+}
+
+static void pk_write(V4 *dst, const V4 *src, uint32_t mask)
+{
+    if (mask & 8) dst->c[0] = src->c[0];
+    if (mask & 4) dst->c[1] = src->c[1];
+    if (mask & 2) dst->c[2] = src->c[2];
+    if (mask & 1) dst->c[3] = src->c[3];
+}
+
+/* Lane l of v (a vec4 per lane) to dst[l], for the first n lanes. */
+static void pk_store(const V4 *v, uint32_t n, float *const dst[4])
+{
+    __m128 r0 = v->c[0], r1 = v->c[1], r2 = v->c[2], r3 = v->c[3];
+
+    _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
+    _mm_storeu_ps(dst[0], r0);
+    if (n > 1) _mm_storeu_ps(dst[1], r1);
+    if (n > 2) _mm_storeu_ps(dst[2], r2);
+    if (n > 3) _mm_storeu_ps(dst[3], r3);
+}
+#endif /* VSH_SSE */
+
+int nv2a_vsh_run4(const float in[][NV2A_VSH_INPUTS][4], uint32_t n,
+                  Nv2aVshOutput *const out[])
+{
+    uint32_t l;
+
+    if (n == 0 || n > NV2A_VSH_LANES)
+        return 0;
+    vsh_dump_new_program();
+    if (s_cxt_write) {
+        for (l = 0; l < n; l++)
+            if (!nv2a_vsh_run(in[l], out[l]))
+                return 0;
+        return 1;
+    }
+    if (s_dec_stale)
+        decode_program();
+    if (!s_dec_n)
+        return 0;
+#ifndef VSH_SSE
+    for (l = 0; l < n; l++)
+        if (!nv2a_vsh_run(in[l], out[l]))
+            return 0;
+    return 1;
+#else
+    {
+        V4 t[13], o[13], vin[16];
+        int a0[4] = {0, 0, 0, 0};
+        const __m128 one = _mm_set1_ps(1.0f), zero = _mm_setzero_ps();
+        uint32_t s, i;
+        int k;
+
+        for (i = 0; i < 13; i++)
+            for (k = 0; k < 4; k++)
+                t[i].c[k] = o[i].c[k] = zero;
+        o[3].c[3] = o[4].c[3] = one;
+        o[9].c[3] = o[10].c[3] = o[11].c[3] = o[12].c[3] = one;
+
+        for (i = 0; i < 16; i++) {
+            __m128 r0, r1, r2, r3;
+            if (!(s_dec_inmask & (1u << i)))
+                continue;
+            r0 = _mm_loadu_ps(in[0][i]);
+            r1 = _mm_loadu_ps(in[n > 1 ? 1 : 0][i]);
+            r2 = _mm_loadu_ps(in[n > 2 ? 2 : 0][i]);
+            r3 = _mm_loadu_ps(in[n > 3 ? 3 : 0][i]);
+            _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
+            vin[i].c[0] = r0; vin[i].c[1] = r1; vin[i].c[2] = r2; vin[i].c[3] = r3;
+        }
+
+        for (s = 0; s < s_dec_n; s++) {
+            const DecIns *d = &s_dec[s];
+            const DecPk *p = &s_pk[s];
+            V4 a, b, c, mres, ires;
+
+            for (k = 0; k < 4; k++)
+                a.c[k] = b.c[k] = c.c[k] = mres.c[k] = ires.c[k] = zero;
+            if (p->need & 1) pk_read(&d->src[0], p->sel[0], t, vin, a0, &a);
+            if (p->need & 2) pk_read(&d->src[1], p->sel[1], t, vin, a0, &b);
+            if (p->need & 4) pk_read(&d->src[2], p->sel[2], t, vin, a0, &c);
+
+            if (d->mac)
+                pk_mac(d->mac, &a, &b, &c, &mres, a0, n);
+            if (d->ilu)
+                pk_ilu(d->ilu, &c, &ires, n);
+
+            if (p->mac_t != PK_NONE)
+                pk_write(&t[p->mac_t], &mres, d->mac_mask);
+            if (p->ilu_t != PK_NONE)
+                pk_write(&t[p->ilu_t], &ires, d->ilu_mask);
+            if (p->out_t != PK_NONE && p->out_t != PK_TOC)
+                pk_write(p->out_t == 0 ? &t[12] : &o[p->out_t],
+                         d->out_ilu ? &ires : &mres, d->omask);
+
+            if (d->final) {
+                float *dst[4];
+                float pp[4];
+
+                for (l = 0; l < n; l++) dst[l] = out[l]->pos;
+                pk_store(&t[12], n, dst);
+                for (l = 0; l < n; l++) dst[l] = out[l]->d0;
+                pk_store(&o[3], n, dst);
+                for (l = 0; l < n; l++) dst[l] = out[l]->d1;
+                pk_store(&o[4], n, dst);
+                for (l = 0; l < n; l++) dst[l] = out[l]->fog;
+                pk_store(&o[5], n, dst);
+                for (i = 0; i < 4; i++) {
+                    for (l = 0; l < n; l++) dst[l] = out[l]->tex[i];
+                    pk_store(&o[9 + i], n, dst);
+                }
+                _mm_storeu_ps(pp, o[6].c[0]);
+                for (l = 0; l < n; l++) out[l]->pts = pp[l];
+                return 1;
+            }
+        }
+        return 0;
+    }
+#endif
 }

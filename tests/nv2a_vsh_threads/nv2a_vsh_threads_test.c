@@ -45,6 +45,24 @@
  *     surface filled before each pass and another batch drawn between.
  *   - t12: points on repeated indices (SET_POINT_SIZE 4 px): both arrays equal.
  *
+ * 8 threads run in packets of 4 (nv2a_vsh_run4), 1 thread one by one: every
+ * comparison above is the packet path against the scalar one, and each checks
+ * that packets were run (nv2a_pb_exec_vsh_packed grows).
+ *   - t13: batches of 6..60 indices, so the last packet of a chunk and of a
+ *     batch holds 1, 2, 3 and 4 vertices (every remainder of the unique
+ *     vertices after the first, which runs alone, mod 4 is met): equal to the
+ *     1-thread vertices, with the threshold at 0 (all shared out) and with
+ *     the default (small ones on the executor, also in packets).
+ *   - t14: RECOMP_VSH_BATCH=0 (nv2a_pb_exec_set_vsh_batch(0)): the grid with
+ *     8 threads equals 1 thread and no packet runs.
+ *   - t15: a program with a0 (ARL, c[a0+30], c[a0+188] reaching past c[191]),
+ *     RSQ, RCC, EXP and LIT beside MACs, and a position whose w is 0, -0 or
+ *     1: equal to 1 thread. A wrong a0 lane, a lane past the packet's end or
+ *     an ILU result in the wrong register would show there (linear fog is on, oFog = R1 reaches the back end).
+ *   - t16: the same with RECOMP_VSH_BATCH_VERIFY (nv2a_pb_exec_set_vsh_verify):
+ *     the executor reruns every packet's lanes one by one itself; vertices
+ *     were checked and none differs.
+ *
  * Harness as tests/nv2a_points. */
 #include <math.h>
 #include <stddef.h>
@@ -54,6 +72,7 @@
 #include <string.h>
 #include <xmmintrin.h>
 #include "nv2a_backend.h"
+#include "../nv2a_vsh/vsh_encode.h"
 
 #define W 256
 #define H 256
@@ -87,6 +106,13 @@ extern uint32_t nv2a_pb_exec_vsh_threaded(void);
 extern void nv2a_pb_exec_vsh_buckets(uint32_t out[12]);
 extern void nv2a_pb_exec_set_vsh_min_parallel(int n);
 extern uint32_t nv2a_pb_exec_xb_hits(void);
+extern void nv2a_pb_exec_set_vsh_batch(int on);
+extern void nv2a_pb_exec_set_vsh_verify(int on);
+extern uint32_t nv2a_pb_exec_vsh_packed(void);
+extern void nv2a_pb_exec_vsh_verify_stats(uint32_t out[3]);
+
+/* same_both: packets expected to run in its 8-thread pass (0: batch off). */
+static int s_want_packed = 1;
 
 static void m(uint32_t method, uint32_t param) { nv2a_pb_exec_method(0, method, param); }
 static uint32_t f2u(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
@@ -194,7 +220,7 @@ static void draw_grid(void)
  * keep that run's colour rather than happen to match. */
 static void grid_same(Nv2aVertexEx *one, float c10, float c12)
 {
-    uint32_t before, i;
+    uint32_t before, packed_before, i;
 
     nv2a_pb_exec_set_vsh_threads(1);
     draw_grid();
@@ -204,10 +230,12 @@ static void grid_same(Nv2aVertexEx *one, float c10, float c12)
     draw_grid();
     set_const(12, c12, c12 * 0.5f, 0.0f, 0.0f);
     before = nv2a_pb_exec_vsh_threaded();
+    packed_before = nv2a_pb_exec_vsh_packed();
     nv2a_pb_exec_set_vsh_threads(8);
     draw_grid();
     CHECK(s_be.n == NI);
     CHECK(nv2a_pb_exec_vsh_threaded() > before);
+    CHECK(nv2a_pb_exec_vsh_packed() > packed_before);
     CHECK(memcmp(one, s_be.v, sizeof *one * NI) == 0);
     for (i = 0; i < s_be.n; i++) {
         const float *p = (const float *)(s_mem + POS_AT + 12u * s_ix[i]);
@@ -272,7 +300,7 @@ static void buckets(void)
 static void prefix_same(uint32_t ni, int min_par, float c10, float c12, int want_threaded)
 {
     static Nv2aVertexEx one[NI];
-    uint32_t before, after, uniq;
+    uint32_t before, after, uniq, packed_before;
 
     nv2a_pb_exec_set_vsh_min_parallel(min_par);
     nv2a_pb_exec_set_vsh_threads(1);
@@ -283,9 +311,11 @@ static void prefix_same(uint32_t ni, int min_par, float c10, float c12, int want
     draw_grid();
     set_const(12, c12, c12 * 0.5f, 0.0f, 0.0f);
     before = nv2a_pb_exec_vsh_threaded();
+    packed_before = nv2a_pb_exec_vsh_packed();
     nv2a_pb_exec_set_vsh_threads(8);
     uniq = draw_prefix(ni);
     after = nv2a_pb_exec_vsh_threaded();
+    CHECK(nv2a_pb_exec_vsh_packed() > packed_before);   /* also the executor's own small batches */
     CHECK(s_be.n == ni);
     CHECK(want_threaded ? after - before == uniq : after == before);
     CHECK(memcmp(one, s_be.v, sizeof *one * ni) == 0);
@@ -347,7 +377,7 @@ static void same_both(void (*draw)(void), const char *what, int want_hits)
 {
     static Nv2aVertexEx one[MAX_V];
     static Nv2aVertex one1[MAX_V];
-    uint32_t n1, hits;
+    uint32_t n1, hits, packed_before;
 
     nv2a_pb_exec_set_vsh_threads(1);
     draw();
@@ -359,7 +389,13 @@ static void same_both(void (*draw)(void), const char *what, int want_hits)
     set_const(12, 0.25f, 0.125f, 0.0f, 0.0f);
     nv2a_pb_exec_set_vsh_threads(8);
     hits = nv2a_pb_exec_xb_hits();
+    packed_before = nv2a_pb_exec_vsh_packed();
     draw();
+    if (s_want_packed ? nv2a_pb_exec_vsh_packed() <= packed_before
+                      : nv2a_pb_exec_vsh_packed() != packed_before) {
+        printf("FAIL: %s: packets %s\n", what, s_want_packed ? "did not run" : "ran with the batch off");
+        s_fail = 1;
+    }
     if (s_be.n != n1 || n1 == 0 || !same_vertices(one, one1, s_be.v, s_be.v1, n1)) {
         printf("FAIL: %s: %u vertices with 1 thread, %u with 8, or they differ\n", what, n1, s_be.n);
         s_fail = 1;
@@ -444,12 +480,93 @@ static void surface_same(void)
     }
 }
 
+/* t13: the first ni indices with 1 thread and with 8, every vertex shared out
+ * (threshold 0) or the default threshold: equal, and packets ran. Returns the
+ * vertices the 8-thread pass ran on several threads (the batch's unique
+ * vertices, the first included, when the threshold is 0), so the caller knows
+ * how many the last packets held. */
+static uint32_t tail_same(uint32_t ni, int min_par)
+{
+    static Nv2aVertexEx one[NI];
+    uint32_t n1, packed_before, threaded_before, threaded;
+
+    nv2a_pb_exec_set_vsh_min_parallel(min_par);
+    nv2a_pb_exec_set_vsh_threads(1);
+    draw_prefix(ni);
+    n1 = s_be.n;
+    CHECK(n1 > 0);
+    memcpy(one, s_be.v, sizeof *one * n1);
+    set_const(12, 99.0f, 99.0f, 99.0f, 99.0f);
+    draw_grid();
+    set_const(12, 0.25f, 0.125f, 0.0f, 0.0f);
+    packed_before = nv2a_pb_exec_vsh_packed();
+    threaded_before = nv2a_pb_exec_vsh_threaded();
+    nv2a_pb_exec_set_vsh_threads(8);
+    draw_prefix(ni);
+    threaded = nv2a_pb_exec_vsh_threaded() - threaded_before;
+    CHECK(s_be.n == n1);
+    CHECK(memcmp(one, s_be.v, sizeof *one * n1) == 0);
+    CHECK(nv2a_pb_exec_vsh_packed() > packed_before);
+    return threaded;
+}
+
+/* t15: attribute 0 as float4 whose w is 0 for every 7th vertex, -0 for every
+ * 11th and 1 otherwise; the triangles it draws are the grid's. */
+static void d_t15(void)
+{
+    int i;
+    for (i = 0; i < NV; i++) {
+        float p[4];
+        memcpy(p, s_mem + POS_AT + 12u * (uint32_t)i, 12);
+        p[3] = (i % 7 == 0) ? 0.0f : (i % 11 == 0) ? -0.0f : 1.0f;
+        memcpy(s_mem + POS4_AT + 16u * (uint32_t)i, p, 16);
+    }
+    m(0x1720, POS4_AT); m(0x1760, 2 | (4 << 4) | (16 << 8));      /* attr 0: float4 */
+    draw_prim(5, 1404);
+    m(0x1720, POS_AT);  m(0x1760, 2 | (3 << 4) | (12 << 8));      /* back to float3 */
+}
+
+/* 1 mov oPos, v0 ; 2 mul R0, v0, c[20] ; 3 arl a0, R0.x (0..5) ; 4 mov oD0,
+ * c[a0+30] ; 5 mov oD1, c[a0+188] (past c[191] is c[0]) ; 6 rsq R1, v0.z ;
+ * 7 mul oT0, R1, v0 ; 8 rcc R1.x, v0.y beside max oT1, v0, -v0 (the rcc lands
+ * in R1 whatever the temp field says) ; 9 mov oFog, R1 ; 10 exp oT2, v0.x ;
+ * 11 lit oT3, v0 (final). */
+static void t15_program(void)
+{
+    uint32_t w[11][4];
+    VshSrc in0 = vsh_src(2, 0, VSH_XYZW, 0), none = vsh_src(3, 0, VSH_XYZW, 0);
+    int n = 0, i;
+
+    vsh_enc(w[n++], 1, 0, 0, 0, in0, none, none, 0, 0, 0, 0xF, 1, 0, 0, 0, 0);
+    vsh_enc(w[n++], 2, 0, 20, 0, in0, vsh_src(3, 0, VSH_XYZW, 0), none, 0xF, 0, 0, 0, 0, 0, 0, 0, 0);
+    vsh_enc(w[n++], 13, 0, 0, 0, vsh_src(1, 0, VSH_XXXX, 0), none, none, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    vsh_enc(w[n++], 1, 0, 30, 0, none, none, none, 0, 0, 0, 0xF, 1, 3, 0, 1, 0);
+    vsh_enc(w[n++], 1, 0, 188, 0, none, none, none, 0, 0, 0, 0xF, 1, 4, 0, 1, 0);
+    vsh_enc(w[n++], 0, 4, 0, 0, none, none, vsh_src(2, 0, VSH_ZZZZ, 0), 0, 0xF, 1, 0, 0, 0, 0, 0, 0);
+    vsh_enc(w[n++], 2, 0, 0, 0, vsh_src(1, 1, VSH_XYZW, 0), in0, none, 0, 0, 0, 0xF, 1, 9, 0, 0, 0);
+    vsh_enc(w[n++], 10, 3, 0, 0, in0, vsh_src(2, 0, VSH_XYZW, 1), vsh_src(2, 0, VSH_YYYY, 0),
+            0, 0x8, 7, 0xF, 1, 10, 0, 0, 0);
+    vsh_enc(w[n++], 1, 0, 0, 0, vsh_src(1, 1, VSH_XYZW, 0), none, none, 0, 0, 0, 0xF, 1, 5, 0, 0, 0);
+    vsh_enc(w[n++], 0, 5, 0, 0, none, none, vsh_src(2, 0, VSH_XXXX, 0), 0, 0xF, 5, 0xF, 1, 11, 1, 0, 0);
+    vsh_enc(w[n++], 0, 7, 0, 0, none, none, in0, 0, 0xF, 6, 0xF, 1, 12, 1, 0, 1);
+    load_program((const uint32_t (*)[4])w, n);
+    set_const(20, 0.02f, 0.02f, 0.02f, 0.02f);
+    for (i = 0; i < 6; i++)
+        set_const(30u + (uint32_t)i, 10.0f + (float)i, 20.0f + (float)i, 0.5f * (float)i, 1.0f);
+    for (i = 0; i < 4; i++)
+        set_const(188u + (uint32_t)i, 100.0f + (float)i, -3.0f * (float)i, 7.0f, 0.25f);
+    set_const(0, 777.0f, -5.0f, 0.125f, 9.0f);
+}
+
 int main(void)
 {
     static Nv2aVertexEx one[NI];
     uint32_t w[3][4];
     unsigned int csr = _mm_getcsr();
     int k;
+
+    nv2a_pb_exec_set_vsh_batch(1);
+    nv2a_pb_exec_set_vsh_verify(0);
 
     s_be.v = (Nv2aVertexEx *)calloc(MAX_V, sizeof *s_be.v);
     s_be.v1 = (Nv2aVertex *)calloc(MAX_V, sizeof *s_be.v1);
@@ -588,6 +705,52 @@ int main(void)
      * through s_xsrc, the same as the copy the 1-thread run makes. */
     same_both(d_points, "t12 points", 0);
     CHECK(s_be.n > 0);
+
+    /* (t13) tails: the batch's and the chunk's last packet holds 1..4 vertices. */
+    {
+        uint32_t ni, rem = 0;
+        for (ni = 6; ni <= 60; ni++) {
+            uint32_t nu = tail_same(ni, 0);          /* all of them shared out */
+            CHECK(nu > 0);
+            rem |= 1u << ((nu - 1u) % 4u);           /* the packets after the first vertex */
+        }
+        for (ni = 6; ni <= 60; ni += 3)
+            tail_same(ni, -1);
+        CHECK(rem == 0xFu);
+        nv2a_pb_exec_set_vsh_min_parallel(-1);
+    }
+    /* (t14) packets off: the same vertices, and none ran in a packet. */
+    nv2a_pb_exec_set_vsh_batch(0);
+    s_want_packed = 0;
+    same_both(d_grid, "t14 batch off", 1);
+    s_want_packed = 1;
+    nv2a_pb_exec_set_vsh_batch(1);
+    /* (t15) a0, ILU ops and a w of 0 / -0. */
+    t15_program();
+    /* linear fog, so oFog (R1: the rcc that sat beside the MAC) reaches the
+     * back end: an ILU result written to the wrong register shows in v.fog */
+    m(0x029C, 0x2601); m(0x02A4, 1); mf(0x09C0, 1.0f); mf(0x09C4, 0.003f);
+    same_both(d_t15, "t15 a0 ilu w0", 1);
+    {
+        uint32_t i, varied = 0;
+        for (i = 0; i < s_be.n; i++)
+            varied += s_be.v[i].fog != s_be.v[0].fog;
+        CHECK(varied > 0);                       /* fog is not constant: R1 differs by vertex */
+    }
+    /* (t16) the executor's own check of every packet. */
+    {
+        uint32_t a[3], z[3];
+        nv2a_pb_exec_vsh_verify_stats(a);
+        nv2a_pb_exec_set_vsh_verify(1);
+        same_both(d_t15, "t16 verify", 1);
+        nv2a_pb_exec_set_vsh_verify(0);
+        nv2a_pb_exec_vsh_verify_stats(z);
+        CHECK(z[0] > a[0]);
+        CHECK(z[1] == a[1]);
+    }
+    m(0x02A4, 0);                                /* fog off */
+    mesh_program();
+    m(0x1B00, 0x70000);
     /* (t11) the software path: no back end, the surface itself. */
     nv2a_backend_register(NULL);
     surface_same();

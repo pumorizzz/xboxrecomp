@@ -340,6 +340,7 @@ static struct {
     /* Vertices run (not reused), of them on several threads, and vertices of
      * batches whose program writes constants (run one by one, in order). */
     uint32_t verts_run, verts_threaded, verts_cxt;
+    uint32_t verts_packed;              /* vertices run in packets (nv2a_vsh_run4) */
     /* What the executor thread itself costs (the `[GPU] executor:` line):
      * QPC ticks of a scan (work_qpc, the flip's wait in it counted again in
      * wait_qpc), the vertices it ran itself, batches by the vertices they
@@ -3326,13 +3327,11 @@ static int batch_uses_program(void)
     return (s_gpu.xf_mode & 3) == 2 && !no_vsh;
 }
 
-static int transform_vertex(uint32_t index, Nv2aVshOutput *out)
+/* The program's inputs for the vertex at `index`. */
+static void vertex_inputs(uint32_t index, float in[NV2A_VSH_INPUTS][4])
 {
-    float in[NV2A_VSH_INPUTS][4];
     uint32_t a;
 
-    if (!batch_uses_program())
-        return ffp_vertex(index, out);
     /* An input with no array reads its current value, the last
      * SET_VERTEX_DATA* written to it (0,0,0,1 from reset). Fallout gives its
      * radioactive liquid one colour for the whole mesh that way -- green at
@@ -3342,8 +3341,11 @@ static int transform_vertex(uint32_t index, Nv2aVshOutput *out)
         if (!fetch_attr(&s_gpu.attr[a], index, in[a])
             && !(s_gpu.attr[a].size && s_gpu.attr[a].stride))
             memcpy(in[a], s_gpu.imm_attr[a], sizeof in[a]);
-    if (!nv2a_vsh_run((const float (*)[4])in, out))
-        return 0;
+}
+
+/* What follows the program's run, whether it ran alone or in a packet. */
+static void vertex_post(Nv2aVshOutput *out)
+{
     /* oPos.w == 0 comes from a program that never divided by w: x, y and z
      * are already surface units. The hardware draws such a vertex (xemu
      * clamps w away from zero, in front of the eye), but raster_xf_clipped
@@ -3355,6 +3357,18 @@ static int transform_vertex(uint32_t index, Nv2aVshOutput *out)
      * (anti-aliasing). */
     out->pos[0] *= s_gpu.aa_sx;
     out->pos[1] *= s_gpu.aa_sy;
+}
+
+static int transform_vertex(uint32_t index, Nv2aVshOutput *out)
+{
+    float in[NV2A_VSH_INPUTS][4];
+
+    if (!batch_uses_program())
+        return ffp_vertex(index, out);
+    vertex_inputs(index, in);
+    if (!nv2a_vsh_run((const float (*)[4])in, out))
+        return 0;
+    vertex_post(out);
     return 1;
 }
 
@@ -3386,7 +3400,15 @@ static int transform_vertex(uint32_t index, Nv2aVshOutput *out)
  * processors (the Deck's shape) 64 took the executor's work from 8.5-9.0 to
  * 7.5-7.8 ms a flip, 128 to 7.8, 32 to 7.3-7.7 (within the run-to-run noise
  * of 64). A chunk is about a quarter of a thread's share (8 to 32 entries),
- * so a small batch is spread over all the threads too. */
+ * so a small batch is spread over all the threads too.
+ *
+ * With more than one thread the runs go in packets of four vertices
+ * (nv2a_vsh_run4: one decoded instruction for four vertices, SSE lanes), on
+ * the helpers and on the executor for a small batch; a chunk is a whole number
+ * of packets. Each lane gives what nv2a_vsh_run gives. RECOMP_VSH_BATCH=0 runs
+ * the vertices one by one as before, RECOMP_VSH_BATCH_VERIFY=1 reruns every
+ * packet's lanes one by one and counts the differences. One thread, a
+ * program that writes constants and the fixed-function path stay one by one. */
 #define NV_VSH_MAX_THREADS 16
 #define NV_VSH_MIN_PARALLEL_DEFAULT 64
 
@@ -3458,6 +3480,124 @@ void nv2a_pb_exec_vsh_buckets(uint32_t out[12])
     }
 }
 
+/* RECOMP_VSH_BATCH=0: every vertex through nv2a_vsh_run one by one (the old
+ * path); default on: runs go in packets of NV2A_VSH_LANES (nv2a_vsh_run4). */
+static int s_vsh_batch = -1;
+static int vsh_batch(void)
+{
+    if (s_vsh_batch < 0) {
+        const char *e = getenv("RECOMP_VSH_BATCH");
+        s_vsh_batch = !(e && atoi(e) == 0);
+    }
+    return s_vsh_batch;
+}
+
+/* For tests: packets on or off, as RECOMP_VSH_BATCH (-1: read it again). */
+void nv2a_pb_exec_set_vsh_batch(int on)
+{
+    s_vsh_batch = on < 0 ? -1 : (on != 0);
+}
+
+/* RECOMP_VSH_BATCH_VERIFY=1: each packet's lanes run again one by one and are
+ * compared word for word (NaN as NaN); counts in [GPU] vertex transform. */
+static int s_vsh_verify = -1;
+static int vsh_verify(void)
+{
+    if (s_vsh_verify < 0) {
+        const char *e = getenv("RECOMP_VSH_BATCH_VERIFY");
+        s_vsh_verify = e && atoi(e) != 0;
+    }
+    return s_vsh_verify;
+}
+
+void nv2a_pb_exec_set_vsh_verify(int on)
+{
+    s_vsh_verify = on < 0 ? -1 : (on != 0);
+}
+
+/* For tests: how many vertices have run in packets. */
+uint32_t nv2a_pb_exec_vsh_packed(void) { return s_gpu.verts_packed; }
+
+/* Packet check counts: vertices checked, vertices that differ, vertices that
+ * differ only in the payload of a NaN. */
+#if defined(_WIN32)
+static volatile LONG s_vchk[3];
+static volatile LONG s_vchk_shown;
+#define VCHK_ADD(i, n) InterlockedExchangeAdd(&s_vchk[i], (LONG)(n))
+#define VCHK_SHOWN() InterlockedIncrement(&s_vchk_shown)
+#else
+static uint32_t s_vchk[3], s_vchk_shown;
+#define VCHK_ADD(i, n) (s_vchk[i] += (n))
+#define VCHK_SHOWN() (++s_vchk_shown)
+#endif
+
+void nv2a_pb_exec_vsh_verify_stats(uint32_t out[3])
+{
+    out[0] = (uint32_t)s_vchk[0];
+    out[1] = (uint32_t)s_vchk[1];
+    out[2] = (uint32_t)s_vchk[2];
+}
+
+/* Each lane of a packet against the same vertex run alone. */
+static void packet_verify(const float in[][NV2A_VSH_INPUTS][4], uint32_t n,
+                          Nv2aVshOutput *const out[])
+{
+    uint32_t l, w;
+
+    for (l = 0; l < n; l++) {
+        Nv2aVshOutput ref;
+        uint32_t a[sizeof ref / 4], b[sizeof ref / 4];
+        int differ = 0, nan_only = 0;
+
+        if (!nv2a_vsh_run(in[l], &ref))
+            continue;
+        memcpy(a, &ref, sizeof a);
+        memcpy(b, out[l], sizeof b);
+        for (w = 0; w < sizeof a / sizeof a[0]; w++) {
+            if (a[w] == b[w])
+                continue;
+            if ((a[w] & 0x7F800000u) == 0x7F800000u && (a[w] & 0x7FFFFFu)
+                && (b[w] & 0x7F800000u) == 0x7F800000u && (b[w] & 0x7FFFFFu)) {
+                nan_only = 1;
+                continue;
+            }
+            differ = 1;
+            if (VCHK_SHOWN() <= 8)
+                fprintf(stderr, "[VSH] packet check: lane %u word %u one at a time"
+                        " %08X packet %08X\n", l, w, a[w], b[w]);
+        }
+        VCHK_ADD(0, 1);
+        if (differ)
+            VCHK_ADD(1, 1);
+        else if (nan_only)
+            VCHK_ADD(2, 1);
+    }
+}
+
+/* Run the vertices at s_xu positions xu[0..n-1] (n = 1..NV2A_VSH_LANES) of a
+ * batch that runs the program, as transform_vertex + xb_convert would one by
+ * one: 0 if one could not be run. */
+static int transform_packet(const uint32_t *xu, uint32_t n, int verify)
+{
+    float in[NV2A_VSH_LANES][NV2A_VSH_INPUTS][4];
+    Nv2aVshOutput *out[NV2A_VSH_LANES];
+    uint32_t l;
+
+    for (l = 0; l < n; l++) {
+        vertex_inputs(s_gpu.idx[xu[l]], in[l]);
+        out[l] = &s_xf[xu[l]];
+    }
+    if (!nv2a_vsh_run4((const float (*)[NV2A_VSH_INPUTS][4])in, n, out))
+        return 0;
+    if (verify)
+        packet_verify((const float (*)[NV2A_VSH_INPUTS][4])in, n, out);
+    for (l = 0; l < n; l++) {
+        vertex_post(out[l]);
+        xb_convert(xu[l]);
+    }
+    return 1;
+}
+
 #if defined(_WIN32) && (defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__))
 #include <xmmintrin.h>
 #define NV_VSH_POOL 1
@@ -3471,6 +3611,7 @@ static struct {
     uint32_t count;             /* entries of s_xu */
     uint32_t chunk;             /* entries a thread takes at a time (set with the job) */
     unsigned int csr;           /* the executor's MXCSR */
+    int batch, verify;          /* packets of NV2A_VSH_LANES; check them (set with the job) */
 } s_vp;
 
 /* on_exec: the executor is the caller (it alone counts the vertices it runs). */
@@ -3485,6 +3626,14 @@ static void vp_run(int on_exec)
             e = s_vp.count;
         if (on_exec)
             s_gpu.verts_exec += e - (uint32_t)c;
+        if (s_vp.batch) {
+            for (k = (uint32_t)c; k < e; k += NV2A_VSH_LANES) {
+                uint32_t m = e - k < NV2A_VSH_LANES ? e - k : NV2A_VSH_LANES;
+                if (!transform_packet(&s_xu[k], m, s_vp.verify))
+                    s_vp.failed = 1;
+            }
+            continue;
+        }
         for (k = (uint32_t)c; k < e; k++) {
             uint32_t p = s_xu[k];
             if (!transform_vertex(s_gpu.idx[p], &s_xf[p]))
@@ -3534,6 +3683,11 @@ static void vp_quiet(void)
 static int transform_batch(uint32_t nu)
 {
     uint32_t k;
+    /* Packets only where there are helper threads to share them with: one
+     * thread, a program that writes constants and the fixed-function path run
+     * one by one as before. */
+    int batch = vsh_batch() && vsh_threads() > 1 && !nv2a_vsh_writes_constants()
+                && batch_uses_program();
 
     if (!nu)
         return 1;
@@ -3567,6 +3721,10 @@ static int transform_batch(uint32_t nu)
         /* About four chunks a thread, so a small batch is shared too: a fixed
          * 32 would give a 64-vertex batch to two threads. */
         s_vp.chunk = ch < 8 ? 8 : ch > 32 ? 32 : ch;
+        s_vp.batch = batch;
+        s_vp.verify = batch && vsh_verify();
+        if (batch)
+            s_vp.chunk = (s_vp.chunk + 3u) & ~3u;       /* whole packets */
         s_vp.next = 1;                                  /* s_xu[0] is done */
         s_vp.failed = 0;
         s_vp.csr = _mm_getcsr();
@@ -3575,10 +3733,20 @@ static int transform_batch(uint32_t nu)
         vp_run(1);
         vp_quiet();
         s_gpu.verts_threaded += nu;
+        if (batch)
+            s_gpu.verts_packed += nu - 1;
         return !s_vp.failed;
     }
 #endif
     s_gpu.verts_exec += nu - 1;
+    if (batch) {
+        for (k = 1; k < nu; k += NV2A_VSH_LANES)
+            if (!transform_packet(&s_xu[k], nu - k < NV2A_VSH_LANES ? nu - k : NV2A_VSH_LANES,
+                                  vsh_verify()))
+                return 0;
+        s_gpu.verts_packed += nu - 1;
+        return 1;
+    }
     for (k = 1; k < nu; k++) {
         if (!transform_vertex(s_gpu.idx[s_xu[k]], &s_xf[s_xu[k]]))
             return 0;
@@ -5676,8 +5844,16 @@ void nv2a_pb_exec_report(void)
                     " %u triangles dropped behind the eye\n",
             s_gpu.batches_program, s_gpu.verts_program, s_gpu.tris_behind);
     text_block_printf(&tb, "[GPU] vertex transform: %u run, %u of them on %d threads;"
-                    " %u in batches that write constants\n",
-            s_gpu.verts_run, s_gpu.verts_threaded, vsh_threads(), s_gpu.verts_cxt);
+                    " %u in batches that write constants; %u in packets of %d",
+            s_gpu.verts_run, s_gpu.verts_threaded, vsh_threads(), s_gpu.verts_cxt,
+            s_gpu.verts_packed, NV2A_VSH_LANES);
+    if (vsh_verify()) {
+        uint32_t vc[3];
+        nv2a_pb_exec_vsh_verify_stats(vc);
+        text_block_printf(&tb, "; packet check: %u vertices, %u differ,"
+                        " %u NaN payload only", vc[0], vc[1], vc[2]);
+    }
+    text_block_printf(&tb, "\n");
 #if defined(_WIN32)
     {
         /* The executor's cost since the previous report: time in scans minus
