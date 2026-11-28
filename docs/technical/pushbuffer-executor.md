@@ -252,6 +252,36 @@ contiguous window); a read outside it returns no vertex and the batch is dropped
 Next to those, `Nv2aBatch` carries everything the executor's own pixel path
 reads, so a back end can shade exactly as the CPU rasteriser does:
 
+- **Indexed draws.** To a back end with `Nv2aBackend.indexed` set, a batch of
+  the program or fixed-function path comes as each distinct vertex once and an
+  index for every corner (`Nv2aBatch.index`, `base_ex`, `base_count`; `vertices`
+  and `vertices_ex` NULL): a corner used to be 156 bytes copied by the executor
+  and 128 bytes uploaded by the D3D11 back end, now it is 4 bytes of index
+  and a distinct vertex goes over once (an estimate for a heavy Carbon frame:
+  ~51 MB of copies and uploads a flip become ~11 MB; measured figures to follow).
+  The stream the GPU draws is the same, in the same order,
+  so the picture is the same bit for bit. Vertices a triangle makes itself
+  (near-plane and z-plane clipping) follow the batch's own in the base
+  (at most 32768 a draw; a fuller buffer is drawn first). The old form
+  stays for points, the polygon offset (it moves the corners of a triangle),
+  the `compare` back end, one vertex thread, a program that writes constants
+  (CXT_WRITE_EN: its vertices run one by one and nothing converts them for the
+  base) and the screen-space path.
+  `DrawIndexed` reads 32-bit indices from a 4 MB ring beside the 32 MB vertex
+  ring (`BaseVertexLocation` = where the batch's vertices start); a batch
+  too big for a ring, or no index buffer, is gathered back into corners.
+  Frame skip's journal and `fs_covers` read the corners through the index
+  (the journal holds the corners, so a replay is unchanged), the dirty
+  rectangle is the corners' box. `[GPURAST]` prints `indexed draws N
+  (V vertices for C corners)`. `RECOMP_GPU_RASTER_INDEXED=0` sends the old form;
+  `RECOMP_GPU_RASTER_INDEXED_VERIFY=1` sends both and compares every corner
+  word for word (`check N corners, D differ`, the first eight differences as
+  `[GPURAST] indexed check: corner ...`). The old form is made afresh from each
+  triangle's own vertex (`backend_from_xf`), the indexed one is what the vertex
+  threads converted into the base (or, for a vertex the triangles made, what
+  the walk converted behind it): so the check finds a wrong index, a wrong base
+  entry or a conversion that depends on the thread, not an error both forms
+  share (that is the vertex stream's own tests').
 - `vertices_ex`: the same triangles with every interpolant (`Nv2aVertexEx`):
   diffuse and specular colours unclamped, the fog factor already through the
   fog unit, and all four stages' texture coordinates as the program left them
@@ -422,6 +452,15 @@ Two more steps took the readback out of the frame altogether:
     boundary; run `EPOCH=method` beside it to tell.
   - `RECOMP_GPU_RASTER_SYNC=all` still writes a dirty target back at an
     ordering method.
+  - `rt_taken`'s compare of a big dirty rectangle (256 KB and more) is cut into
+    rows of about 64 KB and run on the vertex helper threads
+    (`nv2a_backend_parallel`, the executor taking its share): it reads two
+    buffers and writes nothing, so the answer is the serial loop's, but memory
+    reads faster over several cores (on the Deck the compares cost 3-4 times
+    what they do on a PC). The end of the `[GPURAST] epochs` line,
+    `; taken on the helpers K`, counts the compares that were shared out
+    (`nv2a_backend_parallel` returned 1: not with one thread, not below 256 KB).
+    `RECOMP_GPU_RASTER_TAKEN_PAR=0` compares on the executor thread, as before.
   The rule and the VSH cut-off of 64 are verified on Fallout: BoS only (the bar,
   the route to the trader, the whole Tutorial: stale 0 in all). For a new title
   run it once with `RECOMP_GPU_RASTER_EPOCH_VERIFY=1` before trusting it, and
@@ -432,10 +471,31 @@ Two more steps took the readback out of the frame altogether:
   backend syncs a flip: N (would end the epoch: semaphore, NOP 5, other class,
   reports, flip/notify; order only: M; NOP params 0/5/other), scan ends a flip
   K (without a semaphore or marker: Z); off the clip rectangle a flip: A draws
-  (B indices) not sent, C kept for another target`. The work is the time in scans (QPC)
+  (B indices) not sent, C kept for another target; split ms a flip: dedup,
+  vertices (own, wait, alone), triangles, back end (taken, check, textures,
+  upload), flip, other`. The work is the time in scans (QPC)
   minus the flip's own wait, so it compares across frame limits and machines;
   `at` is seconds since the process started, to line a window up with a log's
-  other marks. The line after `[GPURAST]`, `[GPURAST] epochs N (methods, scan
+  other marks. The `split` part, from the second window on, cuts that work by
+  phase, stamped with the TSC (two `rdtsc` a phase, ~3.5 thousand a flip,
+  0.06 ms at 40 k vertex runs in the Deck imitation; `RECOMP_PB_SPLIT=0` leaves it
+  out) and turned into ms by the window's QPC span: `dedup` the first-use
+  pass over the indices (and the back end's arrays), `vertices` the whole
+  `transform_batch` -- `own` what the executor itself ran, `wait` waiting for
+  the helpers to settle, `alone` batches small enough to stay on the executor
+  (`RECOMP_VSH_MIN_PARALLEL`) -- `triangles` the walk over the primitives
+  (clip, queue, corner copies) less the back end calls made inside it,
+  `back end` the calls into the back end's `draw`/`clear`, of which the back
+  end says `taken` (`rt_taken`'s compares), `check` (`rt_check` and its
+  uploads), `textures` (`tex_resolve`: hash, decode, upload) and `upload` (vertex
+  upload and the draw calls) through `Nv2aBackend.costs` -- counted only inside
+  its draw and clear calls, so they are parts of `back end` (the same work done
+  from a sync, a present or a flip belongs to `flip` and `other`) -- `flip` the present
+  and flip calls, and `other` the rest of the work (method decoding, syncs,
+  state), so that the fields add up to the work. Deck imitation (4 threads,
+  Matron to Jesse), windows from 38 k runs a flip: work 8.8 ms = dedup 0.27 +
+  vertices 3.55 (own 2.67, wait 0.16, alone 0.60) + triangles 1.79 + back end 1.79
+  (taken 0.75, textures 0.25, upload 0.52) + flip 0.24 + other 1.16. The line after `[GPURAST]`, `[GPURAST] epochs N (methods, scan
   ends, flips); compared: taken ... check ... ; hashed: textures ... frame skip
   ...; order syncs kept N; stale (verify on|off): textures, targets, taken`,
   counts per 10 s window. `[GPU] ... fps` is unchanged. The line before them,
@@ -775,6 +835,10 @@ frames Carbon compares at 0.00–0.02%.
 | `RECOMP_VSH_BATCH=0` | every vertex program runs one vertex at a time (`nv2a_vsh_run`), as before the packets; default: packets of four on the helper threads and for a small batch on the executor (not with one thread, not under CXT_WRITE_EN) |
 | `RECOMP_VSH_BATCH_VERIFY=1` | diagnostics: each packet's lanes are run again one by one and compared word for word (a NaN against a NaN is only counted); `[GPU] vertex transform:` gets `packet check: N vertices, D differ, P NaN payload only` and the first differing words are printed as `[VSH] packet check: lane ...`. Unset: off |
 | `RECOMP_VSH_MIN_PARALLEL=<n>` | a batch with more than `n` unique vertices to run is shared out over the threads, a smaller one stays on the executor (default 64; `256` is the old cut-off) |
+| `RECOMP_PB_SPLIT=0` | the `[GPU] executor:` line leaves out the `split ms a flip` part (default: on, two `rdtsc` a phase; see "Executor cost report") |
+| `RECOMP_GPU_RASTER_TAKEN_PAR=0` | the D3D11 back end compares a big dirty target's rows on the executor thread, not on the vertex helpers (see "Epochs") |
+| `RECOMP_GPU_RASTER_INDEXED=0` | the D3D11 back end gets every corner of a batch in full, as before the indexed form (see "Indexed draws") |
+| `RECOMP_GPU_RASTER_INDEXED_VERIFY=1` | diagnostics: a batch comes in both forms and the back end compares every corner (`check N corners, D differ` in `[GPURAST]`); the draw is the indexed one. Unset: off |
 | `RECOMP_GPU_RASTER_EPOCH=method` | the D3D11 back end ends an epoch at every executor method that drains the pipeline, as before the epoch rule (see "Epochs"); unset: only where the title can see the GPU's progress |
 | `RECOMP_GPU_RASTER_EPOCH_VERIFY=1` | diagnostics: the back end looks again at guest RAM it trusts within an epoch and counts a texture, a clean target or a dirty target that changed (`stale textures / targets / taken` in `[GPURAST] epochs`); it changes nothing. Unset: off |
 | `RECOMP_FFP_TRACE` | composite matrix and sample vertices of the first fixed-function batches |
