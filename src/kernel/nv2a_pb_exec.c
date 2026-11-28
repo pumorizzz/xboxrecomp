@@ -42,6 +42,11 @@
 #include "text_block.h"
 #if defined(_WIN32)
 #include <windows.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#elif defined(__x86_64__) || defined(__i386__)
+#include <x86intrin.h>
+#endif
 #define NV_TLS __declspec(thread)
 #else
 #define NV_TLS __thread
@@ -832,6 +837,36 @@ static int backend_draws(void)
     return s_backend && s_backend->draw;
 }
 
+/* RECOMP_PB_SPLIT=0 turns the phase split of the `[GPU] executor:` line off
+ * (default on: two rdtsc a phase, ~3.5 thousand a flip). */
+static int s_split = -1;
+static int split_on(void)
+{
+    if (s_split < 0) {
+        const char *e = getenv("RECOMP_PB_SPLIT");
+        s_split = !(e && e[0] == '0');
+    }
+    return s_split;
+}
+
+uint64_t nv2a_pb_exec_clock(void);
+
+uint64_t nv2a_backend_ticks(void)
+{
+    if (!split_on())
+        return 0;
+#if defined(_WIN32) && (defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__))
+    return (uint64_t)__rdtsc();
+#else
+    return nv2a_pb_exec_clock();
+#endif
+}
+
+/* TSC ticks of the executor's phases, for the [GPU] executor: line. */
+static struct {
+    uint64_t dedup, verts, own, wait, alone, tris, back, flip;
+} s_split_t;
+
 /* A back end that draws alongside the software path, for comparison: the
  * executor keeps rasterising into guest RAM as if there were none. */
 static int backend_shadow(void)
@@ -1030,8 +1065,12 @@ static void clear_surface(uint32_t param)
             return;
         current_surface(&surf);
         current_render_state(&rs);
-        s_backend->clear(&surf, &rs, param, s_gpu.clear_color,
-                         s_gpu.zstencil_clear);
+        {
+            uint64_t sp0 = nv2a_backend_ticks();
+            s_backend->clear(&surf, &rs, param, s_gpu.clear_color,
+                             s_gpu.zstencil_clear);
+            s_split_t.back += nv2a_backend_ticks() - sp0;
+        }
         s_bk_last.valid = 0;
         if (!backend_shadow()) {
             s_gpu.clears++;
@@ -2246,7 +2285,11 @@ static void backend_flush(int textured, uint32_t kind)
         if (RS.texs[st].valid)
             batch.stage_valid |= 1u << st;
     }
-    s_backend->draw(&surf, &batch);
+    {
+        uint64_t sp0 = nv2a_backend_ticks();
+        s_backend->draw(&surf, &batch);
+        s_split_t.back += nv2a_backend_ticks() - sp0;
+    }
     if (kind == NV2A_BATCH_XF) {
         s_bk_last.valid = 1;
         s_bk_last.surf = surf;
@@ -3715,8 +3758,11 @@ static int transform_batch(uint32_t nu)
     }
     if (nu > (uint32_t)vsh_min_parallel() && s_vp.started) {
         uint32_t ch = (nu + 4u * (uint32_t)vsh_threads() - 1u) / (4u * (uint32_t)vsh_threads());
+        uint64_t sp0 = nv2a_backend_ticks(), sp1, sp2;
         InterlockedIncrement(&s_vp.gen);                /* odd: setting up */
         vp_quiet();
+        sp1 = nv2a_backend_ticks();
+        s_split_t.wait += sp1 - sp0;
         s_vp.count = nu;
         /* About four chunks a thread, so a small batch is shared too: a fixed
          * 32 would give a 64-vertex batch to two threads. */
@@ -3731,7 +3777,10 @@ static int transform_batch(uint32_t nu)
         InterlockedIncrement(&s_vp.gen);                /* even: open */
         WakeByAddressAll((PVOID)&s_vp.gen);
         vp_run(1);
+        sp2 = nv2a_backend_ticks();
+        s_split_t.own += sp2 - sp1;
         vp_quiet();
+        s_split_t.wait += nv2a_backend_ticks() - sp2;
         s_gpu.verts_threaded += nu;
         if (batch)
             s_gpu.verts_packed += nu - 1;
@@ -3739,18 +3788,23 @@ static int transform_batch(uint32_t nu)
     }
 #endif
     s_gpu.verts_exec += nu - 1;
-    if (batch) {
-        for (k = 1; k < nu; k += NV2A_VSH_LANES)
-            if (!transform_packet(&s_xu[k], nu - k < NV2A_VSH_LANES ? nu - k : NV2A_VSH_LANES,
-                                  vsh_verify()))
+    {
+        uint64_t sp0 = nv2a_backend_ticks();
+        if (batch) {
+            for (k = 1; k < nu; k += NV2A_VSH_LANES)
+                if (!transform_packet(&s_xu[k], nu - k < NV2A_VSH_LANES ? nu - k : NV2A_VSH_LANES,
+                                      vsh_verify()))
+                    return 0;
+            s_gpu.verts_packed += nu - 1;
+            s_split_t.alone += nv2a_backend_ticks() - sp0;
+            return 1;
+        }
+        for (k = 1; k < nu; k++) {
+            if (!transform_vertex(s_gpu.idx[s_xu[k]], &s_xf[s_xu[k]]))
                 return 0;
-        s_gpu.verts_packed += nu - 1;
-        return 1;
-    }
-    for (k = 1; k < nu; k++) {
-        if (!transform_vertex(s_gpu.idx[s_xu[k]], &s_xf[s_xu[k]]))
-            return 0;
-        xb_convert(s_xu[k]);
+            xb_convert(s_xu[k]);
+        }
+        s_split_t.alone += nv2a_backend_ticks() - sp0;
     }
     return 1;
 }
@@ -3949,8 +4003,9 @@ static void raster_batch_program(void)
     uint32_t i, n = s_gpu.idx_count;
     const uint32_t *xf_runs = NULL;                /* the positions that ran, or all */
     uint32_t xf_nruns = n;
+    uint64_t sp_tri0 = 0, sp_back0 = 0;            /* split: the triangle walk */
 
-    RS.zclip_min = reg_f(0x0394);                  /* SET_CLIP_MIN */
+    RS.zclip_min = reg_f(0x0394);                /* SET_CLIP_MIN */
     RS.zclip_max = reg_f(0x0398);                  /* SET_CLIP_MAX */
     RS.zclip_on = RS.zclip_max > RS.zclip_min;
     s_xf_mapped = 0;
@@ -3987,6 +4042,7 @@ static void raster_batch_program(void)
              * instead of a 116-byte copy for each index (~42 thousand a heavy
              * Carbon frame, 0.3-0.6 ms of the Deck imitation). */
             uint32_t nu = 0;
+            uint64_t sp0 = nv2a_backend_ticks(), sp1;
 
             for (i = 0; i < n; i++) {
                 uint32_t ix = s_gpu.idx[i];
@@ -4008,29 +4064,36 @@ static void raster_batch_program(void)
                 s_xb_n = n;
                 s_xb_on = 1;
             }
+            sp1 = nv2a_backend_ticks();
+            s_split_t.dedup += sp1 - sp0;
             if (!transform_batch(nu)) {
                 s_xb_on = 0;
                 return;                                /* no program loaded */
             }
+            s_split_t.verts += nv2a_backend_ticks() - sp1;
             s_xf_mapped = 1;
             xf_runs = s_xu;
             xf_nruns = nu;
             goto transformed;
         }
-        for (i = 0; i < n; i++) {
-            uint32_t ix = s_gpu.idx[i];
-            uint32_t slot = (ix * 2654435761u) >> 20;
-            if (reuse && vc[slot].gen == gen && vc[slot].idx == ix) {
-                s_xf[i] = s_xf[vc[slot].pos];
-                continue;
+        {
+            uint64_t sp0 = nv2a_backend_ticks();
+            for (i = 0; i < n; i++) {
+                uint32_t ix = s_gpu.idx[i];
+                uint32_t slot = (ix * 2654435761u) >> 20;
+                if (reuse && vc[slot].gen == gen && vc[slot].idx == ix) {
+                    s_xf[i] = s_xf[vc[slot].pos];
+                    continue;
+                }
+                if (!transform_vertex(ix, &s_xf[i]))
+                    return;                            /* no program loaded */
+                s_gpu.verts_run++;
+                s_gpu.verts_exec++;
+                vc[slot].idx = ix;
+                vc[slot].pos = i;
+                vc[slot].gen = gen;
             }
-            if (!transform_vertex(ix, &s_xf[i]))
-                return;                                /* no program loaded */
-            s_gpu.verts_run++;
-            s_gpu.verts_exec++;
-            vc[slot].idx = ix;
-            vc[slot].pos = i;
-            vc[slot].gen = gen;
+            s_split_t.verts += nv2a_backend_ticks() - sp0;
         }
 #undef XF_VCACHE
     }
@@ -4181,6 +4244,8 @@ transformed:
     }
     if (backend_draws())
         backend_begin(!s_xf_no_tex, NV2A_BATCH_XF);
+    sp_tri0 = nv2a_backend_ticks();
+    sp_back0 = s_split_t.back;
     switch (s_gpu.prim) {
     case NV_PRIM_TRIANGLES:
         for (i = 0; i + 2 < n; i += 3)
@@ -4215,6 +4280,12 @@ transformed:
     }
     /* The batch's triangles, all at once (see xf_queue_push). */
     xf_queue_flush();
+    {
+        /* The walk less the back end calls made from inside it (a full
+         * buffer is handed over mid-batch). */
+        uint64_t d = nv2a_backend_ticks() - sp_tri0, bk = s_split_t.back - sp_back0;
+        s_split_t.tris += d > bk ? d - bk : 0;
+    }
     if (backend_draws())
         backend_flush(!s_xf_no_tex, NV2A_BATCH_XF);
     s_xb_on = 0;
@@ -5430,6 +5501,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         if (!hidden)
             s_flips_shown++;
         if (s_backend && !hidden) {
+            uint64_t sp0 = nv2a_backend_ticks();
             uint32_t done = s_gpu.drawn_offset ? s_gpu.drawn_offset : s_gpu.color_offset;
             uint32_t rows = s_gpu.drawn_offset ? s_gpu.drawn_y + s_gpu.drawn_h
                                                : RS.clip_y + RS.clip_h;
@@ -5445,6 +5517,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             } else if (s_backend->sync) {
                 s_backend->sync(NV2A_BACKEND_SYNC_PRESENT);
             }
+            s_split_t.flip += nv2a_backend_ticks() - sp0;
         }
         /* Hand the window a copy of the frame just finished.
          *
@@ -5497,8 +5570,11 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             }
         }
         s_gpu.drawn_stale = 1;
-        if (s_backend && s_backend->flip)
+        if (s_backend && s_backend->flip) {
+            uint64_t sp0 = nv2a_backend_ticks();
             s_backend->flip();
+            s_split_t.flip += nv2a_backend_ticks() - sp0;
+        }
 
         if (exec_verbose()) {
             static unsigned n;
@@ -5863,6 +5939,10 @@ void nv2a_pb_exec_report(void)
         static uint32_t l_flips, l_vexec, l_vrun, l_ball, l_order, l_scan, l_notell;
         static uint32_t l_ocd, l_oci, l_ock;
         static uint32_t l_nb[6], l_nr[6], l_tell[5], l_nop[3];
+        /* The phase split: TSC ticks since the previous report, turned into
+         * ms by the QPC time the same span took. */
+        static uint64_t l_tsc, l_split[8], l_bcost[NV2A_BACKEND_COSTS];
+        uint64_t tsc, cur_split[8], bc[NV2A_BACKEND_COSTS];
         LARGE_INTEGER fq, nq;
         uint32_t fl = s_gpu.flips - l_flips;
         uint64_t work, wait;
@@ -5879,6 +5959,14 @@ void nv2a_pb_exec_report(void)
         }
         QueryPerformanceFrequency(&fq);
         QueryPerformanceCounter(&nq);
+        tsc = nv2a_backend_ticks();
+        cur_split[0] = s_split_t.dedup; cur_split[1] = s_split_t.verts;
+        cur_split[2] = s_split_t.own;   cur_split[3] = s_split_t.wait;
+        cur_split[4] = s_split_t.alone; cur_split[5] = s_split_t.tris;
+        cur_split[6] = s_split_t.back;  cur_split[7] = s_split_t.flip;
+        memset(bc, 0, sizeof bc);
+        if (s_backend && s_backend->costs)
+            s_backend->costs(bc);
         ms_tick = 1000.0 / (double)fq.QuadPart;
         wait = s_gpu.wait_qpc - l_wait;
         work = s_gpu.work_qpc - l_work;
@@ -5895,7 +5983,7 @@ void nv2a_pb_exec_report(void)
                             " NOP params 0/5/other %u/%u/%u), scan ends a flip %.1f"
                             " (without a semaphore or marker: %u);"
                             " off the clip rectangle a flip: %.1f draws (%.1f indices) not sent,"
-                            " %.1f kept for another target\n",
+                            " %.1f kept for another target",
                     work * ms_tick / f, span > 0 ? 100.0 * (double)work / span : 0.0,
                     (s_gpu.wait_qpc - l_wait) * ms_tick / f,
                     at_s, fl,
@@ -5916,7 +6004,35 @@ void nv2a_pb_exec_report(void)
                     s_gpu.scan_notell - l_notell,
                     (s_gpu.offclip_draws - l_ocd) / f, (s_gpu.offclip_idx - l_oci) / f,
                     (s_gpu.offclip_kept - l_ock) / f);
+            if (l_tsc && tsc > l_tsc && span > 0) {
+                /* ms per TSC tick of this window, from the QPC span. */
+                double mt = span * ms_tick / (double)(tsc - l_tsc) / f;
+                double d[8], bk[NV2A_BACKEND_COSTS], known, oth;
+                int q;
+                for (q = 0; q < 8; q++)
+                    d[q] = (double)(cur_split[q] - l_split[q]) * mt;
+                for (q = 0; q < NV2A_BACKEND_COSTS; q++)
+                    bk[q] = (double)(bc[q] - l_bcost[q]) * mt;
+                /* [0] dedup [1] vertices [2] own [3] wait [4] alone [5] triangles
+                 * [6] back end [7] flip */
+                known = d[0] + d[1] + d[5] + d[6] + d[7];
+                oth = work * ms_tick / f - known;
+                if (oth < 0.0)
+                    oth = 0.0;
+                text_block_printf(&tb, "; split ms a flip: dedup %.2f, vertices %.2f"
+                                " (own %.2f, wait %.2f, alone %.2f), triangles %.2f,"
+                                " back end %.2f (taken %.2f, check %.2f, textures %.2f,"
+                                " upload %.2f), flip %.2f, other %.2f",
+                        d[0], d[1], d[2], d[3], d[4], d[5], d[6],
+                        bk[0], bk[1], bk[2], bk[3], d[7], oth);
+            }
+            text_block_printf(&tb, "\n");
         }
+        l_tsc = tsc;
+        for (b = 0; b < 8; b++)
+            l_split[b] = cur_split[b];
+        for (b = 0; b < NV2A_BACKEND_COSTS; b++)
+            l_bcost[b] = bc[b];
         l_qpc = (uint64_t)nq.QuadPart;
         l_work = s_gpu.work_qpc;
         l_wait = s_gpu.wait_qpc;

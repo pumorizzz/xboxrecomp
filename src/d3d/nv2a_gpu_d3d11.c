@@ -339,6 +339,10 @@ static struct {
     double stall_ms;
     DWORD last_tick;
 } s_st;
+/* The back end's own cost for the `[GPU] executor:` line (nv2a_backend_ticks()
+ * units): 0 rt_taken, 1 rt_check, 2 tex_resolve in exec_draw, 3 vertex upload
+ * and the draw calls. */
+static uint64_t s_cost[NV2A_BACKEND_COSTS];
 static double s_qpc_ms;
 
 static uint8_t *guest(uint32_t va)
@@ -573,7 +577,7 @@ static int rt_rows_differ(const GpuRt *r)
 }
 
 /* First use in an epoch: upload the rows guest RAM changed. */
-static int rt_check(GpuRt *r)
+static int rt_check_body(GpuRt *r)
 {
     const uint8_t *g;
     uint32_t rb = rt_row_bytes(r), y, run = 0;
@@ -616,6 +620,14 @@ static int rt_check(GpuRt *r)
     if (in_run)
         rt_upload_rows(r, run, r->H);
     return 1;
+}
+
+static int rt_check(GpuRt *r)
+{
+    uint64_t t0 = nv2a_backend_ticks();
+    int rc = rt_check_body(r);
+    s_cost[1] += nv2a_backend_ticks() - t0;
+    return rc;
 }
 
 static void tex_invalidate_range(uint32_t lo, uint32_t hi);
@@ -680,7 +692,7 @@ static int rt_take_dirty(GpuRt *r, uint32_t *x0, uint32_t *y0, uint32_t *x1,
  * RAM as it is. Compared once an epoch where it is sampled or drawn into --
  * that happens per draw -- but before every writeback: a writeback is rare,
  * and the CPU may have taken the bytes since this epoch's look. */
-static int rt_taken(GpuRt *r, int every_time)
+static int rt_taken_body(GpuRt *r, int every_time)
 {
     uint32_t rb = rt_row_bytes(r), y, x0, x1, y1;
     const uint8_t *g = guest(r->va);
@@ -724,6 +736,14 @@ static int rt_taken(GpuRt *r, int every_time)
             return 1;
         }
     return 0;
+}
+
+static int rt_taken(GpuRt *r, int every_time)
+{
+    uint64_t t0 = nv2a_backend_ticks();
+    int rc = rt_taken_body(r, every_time);
+    s_cost[0] += nv2a_backend_ticks() - t0;
+    return rc;
 }
 
 /* tests/nv2a_gpu_backend builds with NV2A_GPU_TEST_HOOKS: the next
@@ -1685,7 +1705,7 @@ static void query_end(ID3D11Query *q)
 
 /* Triangle-list vertices through the ring buffer; each Draw wrapped in an
  * occlusion query when `query`. */
-static void draw_vertices(const Nv2aVertexEx *v, uint32_t n, int query)
+static void draw_vertices_body(const Nv2aVertexEx *v, uint32_t n, int query)
 {
     const uint32_t max_verts = (VB_BYTES / VTX_BYTES) / 3 * 3;
 
@@ -1713,6 +1733,13 @@ static void draw_vertices(const Nv2aVertexEx *v, uint32_t n, int query)
         v += chunk;
         n -= chunk;
     }
+}
+
+static void draw_vertices(const Nv2aVertexEx *v, uint32_t n, int query)
+{
+    uint64_t t0 = nv2a_backend_ticks();
+    draw_vertices_body(v, n, query);
+    s_cost[3] += nv2a_backend_ticks() - t0;
 }
 
 /* ---- RECOMP_GPU_RASTER_PSCHECK -------------------------------------------- */
@@ -2178,7 +2205,11 @@ static void exec_draw(const Nv2aSurface *s, const Nv2aBatch *b)
                             s_st.wb_why[0]++;
                             rt_writeback(&s_rt[i]);
                         }
-                srv[st] = tex_resolve(t);
+                {
+                    uint64_t sp0 = nv2a_backend_ticks();
+                    srv[st] = tex_resolve(t);
+                    s_cost[2] += nv2a_backend_ticks() - sp0;
+                }
             }
         }
         if (srv[st])
@@ -3437,6 +3468,11 @@ static void gpu_flip(void)
 /* ---- install ------------------------------------------------------------ */
 
 static Nv2aBackend s_be;
+
+static void gpu_costs(uint64_t out[NV2A_BACKEND_COSTS])
+{
+    memcpy(out, s_cost, sizeof s_cost);
+}
 static void present_release(void);
 
 static void release_all(void)
@@ -4842,6 +4878,7 @@ int nv2a_gpu_d3d11_install(void)
     /* Frame skip needs the frame's work to be the GPU's alone: compare draws
      * every frame in software too, SYNC=all writes every one back. */
     s_be.pace = s_compare || s_sync_all ? NULL : gpu_pace;
+    s_be.costs = gpu_costs;
     {
         const char *fsk = getenv("RECOMP_FRAME_SKIP");
         const char *lim = getenv("RECOMP_FPS_LIMIT");

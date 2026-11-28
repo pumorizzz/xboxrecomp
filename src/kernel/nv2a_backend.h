@@ -182,7 +182,16 @@ typedef struct {
      * drop it, or draw it later when something reads it). Without pace
      * every flip is shown. */
     int (*pace)(uint32_t va, uint64_t tick, int cadence_show, int cadence_next);
+    /* Optional: the back end's own cost so far, in nv2a_backend_ticks() units, by
+     * kind -- 0 rt_taken's comparisons, 1 rt_check and its uploads, 2 textures
+     * (resolve: hash, decode, upload), 3 vertex upload and draw calls. The
+     * `[GPU] executor:` line prints the differences per window. */
+#define NV2A_BACKEND_COSTS 4
+    void (*costs)(uint64_t out[NV2A_BACKEND_COSTS]);
 } Nv2aBackend;
+
+/* A cheap counter (TSC) both sides stamp with; 0 with RECOMP_PB_SPLIT=0. */
+uint64_t nv2a_backend_ticks(void);
 
 /* Register (or, with NULL, remove) the back end. Call before the title starts
  * submitting work; the executor must also be enabled (RECOMP_PB_EXEC). */
