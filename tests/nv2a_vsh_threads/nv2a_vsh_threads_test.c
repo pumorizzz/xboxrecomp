@@ -62,6 +62,12 @@
  *   - t16: the same with RECOMP_VSH_BATCH_VERIFY (nv2a_pb_exec_set_vsh_verify):
  *     the executor reruns every packet's lanes one by one itself; vertices
  *     were checked and none differs.
+ *   - t17: nv2a_backend_parallel, the pool's job for a back end's loops: with 8
+ *     threads every index of [0, n) is visited exactly once and each piece is
+ *     lo < hi <= n of at most `piece` indices (n, piece: 0/8, 1/8, 7/8, 9/8, 64/1,
+ *     1000/7, 4097/64); n == 0 calls nothing; with 1 thread, or from a thread
+ *     other than the executor, one call fn(0, n); afterwards a batch's vertices
+ *     are the 1-thread ones (the pool is back to vertices).
  *
  * Harness as tests/nv2a_points. */
 #include <math.h>
@@ -71,6 +77,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <xmmintrin.h>
+#include <windows.h>
 #include "nv2a_backend.h"
 #include "../nv2a_vsh/vsh_encode.h"
 
@@ -153,6 +160,46 @@ static int s_fail;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); s_fail = 1; } } while (0)
 
 static uint16_t s_ix[NI];
+
+/* t17: what nv2a_backend_parallel hands the job. */
+typedef struct {
+    volatile LONG *hit;
+    uint32_t n, piece;
+    volatile LONG calls, bad, maxspan;
+    int ret;                    /* what nv2a_backend_parallel returned */
+} PJob;
+
+static void pj_begin(PJob *j, uint32_t n, uint32_t piece)
+{
+    j->hit = (volatile LONG *)calloc(n + 1u, sizeof(LONG));
+    j->n = n; j->piece = piece;
+    j->calls = j->bad = j->maxspan = 0;
+}
+
+static void pj_fn(void *a, uint32_t lo, uint32_t hi)
+{
+    PJob *j = (PJob *)a;
+    uint32_t i;
+    LONG span = (LONG)(hi - lo);
+
+    InterlockedIncrement(&j->calls);
+    if (!(lo < hi && hi <= j->n))
+        InterlockedIncrement(&j->bad);
+    for (;;) {                                 /* the largest span, whatever the order */
+        LONG cur = j->maxspan;
+        if (span <= cur || InterlockedCompareExchange(&j->maxspan, span, cur) == cur)
+            break;
+    }
+    for (i = lo; i < hi && i < j->n; i++)
+        InterlockedIncrement(&j->hit[i]);
+}
+
+static DWORD WINAPI pj_thread(LPVOID a)
+{
+    PJob *j = (PJob *)a;
+    j->ret = nv2a_backend_parallel(pj_fn, j, j->n, j->piece);
+    return 0;
+}
 
 static void setup(void)
 {
@@ -747,6 +794,49 @@ int main(void)
         nv2a_pb_exec_vsh_verify_stats(z);
         CHECK(z[0] > a[0]);
         CHECK(z[1] == a[1]);
+    }
+    /* (t17) nv2a_backend_parallel. */
+    {
+        static const uint32_t cases[][2] = { {0, 8}, {1, 8}, {7, 8}, {9, 8}, {64, 1},
+                                             {1000, 7}, {4097, 64} };
+        size_t c;
+        PJob pj;
+        HANDLE th;
+
+        nv2a_pb_exec_set_vsh_threads(8);
+        for (c = 0; c < sizeof cases / sizeof cases[0]; c++) {
+            uint32_t n = cases[c][0], i, bad = 0;
+            pj_begin(&pj, n, cases[c][1]);
+            pj.ret = nv2a_backend_parallel(pj_fn, &pj, n, cases[c][1]);
+            CHECK(pj.ret == (n > cases[c][1] ? 1 : 0));   /* 1: shared out */
+            for (i = 0; i < n; i++)
+                bad += pj.hit[i] != 1;
+            CHECK(bad == 0);
+            CHECK(pj.bad == 0);
+            CHECK(pj.maxspan <= cases[c][1] || n <= cases[c][1]);
+            CHECK(n == 0 ? pj.calls == 0 : (n <= cases[c][1] ? pj.calls == 1
+                                                              : pj.calls >= 2));
+            free(pj.hit);
+        }
+        /* One thread: a single call over everything. */
+        nv2a_pb_exec_set_vsh_threads(1);
+        pj_begin(&pj, 1000, 7);
+        pj.ret = nv2a_backend_parallel(pj_fn, &pj, 1000, 7);
+        CHECK(pj.ret == 0 && pj.calls == 1 && pj.maxspan == 1000 && pj.bad == 0);
+        free(pj.hit);
+        /* Another thread than the executor: also a single call. */
+        nv2a_pb_exec_set_vsh_threads(8);
+        pj_begin(&pj, 1000, 7);
+        th = CreateThread(NULL, 0, pj_thread, &pj, 0, NULL);
+        CHECK(th != NULL);
+        if (th) {
+            WaitForSingleObject(th, INFINITE);
+            CloseHandle(th);
+        }
+        CHECK(pj.ret == 0 && pj.calls == 1 && pj.maxspan == 1000 && pj.bad == 0);
+        free(pj.hit);
+        /* Vertices again: the pool is not left holding the job. */
+        same_both(d_t15, "t17 pool after a back-end job", 1);
     }
     m(0x02A4, 0);                                /* fog off */
     mesh_program();
