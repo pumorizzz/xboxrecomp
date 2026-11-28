@@ -105,6 +105,14 @@
  *   s29  s28 with four flips the presenter held back (10-13): held > 0 after, and
  *        once it is out of the last 64 flips, frames 100-149 are forecast
  *        shown again (nothing logged or mispredicted).
+ *   s31  L=30, as s3, with an indexed mesh (shared vertices, per-vertex colours) in each
+ *        frame's window, drawn indexed (nv2a_gpu_test_set_indexed(1)) and then the old
+ *        way (0): the skipped window's journal holds the corners either way, so the
+ *        replay at the next shown flip gives the same pixels, and the first run sent
+ *        indexed draws, the second none.
+ *   s32  s22 with the full-screen overwrites drawn as an indexed quad (four shared
+ *        vertices, six indices): fs_covers finds the target overwritten from the indices
+ *        -- shown 6, dropped 5, none replayed.
  *
  * Harness as nv2a_gpu_backend_test.c; Windows only. */
 #include <windows.h>
@@ -176,6 +184,10 @@ extern int nv2a_gpu_test_present_event(void);
 extern int nv2a_gpu_test_gdi_pixel(uint32_t x, uint32_t y, uint32_t *argb);
 extern void nv2a_gpu_test_present_delay(int ms);
 extern void nv2a_gpu_test_ps_counts(int counts[5]);
+extern void nv2a_pb_exec_set_vsh_threads(int n);
+extern void nv2a_pb_exec_set_vsh_min_parallel(int n);
+extern void nv2a_gpu_test_set_indexed(int mode);
+extern void nv2a_gpu_test_idx_stats(uint32_t out[7]);
 
 enum { ST_SHOWN, ST_SKIPPED, ST_NR_PRESENTER, ST_NR_GPU, ST_LOGGED, ST_DROPPED,
        ST_RP_READY, ST_RP_OBSERVED, ST_RP_NOTSELF, ST_RP_FULL, ST_MP_SKIP, ST_MP_SHOW,
@@ -1406,6 +1418,144 @@ static void s30(void)
     CHECK(st(ST_STALE) == 0);
 }
 
+/* A rectangle as an indexed mesh: four vertices, two triangles sharing an edge, six
+ * indices, a different colour on each corner (white when `tint` is 0); stage 0 the
+ * linear A8R8G8B8 texture at tex. The vertex stream is rect()'s, the corners shared. */
+static void iquad(float x0, float y0, float x1, float y1, uint32_t tex, uint32_t tw,
+                  uint32_t th, uint32_t tpitch, int tint)
+{
+    static const float I[16] = { 1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  0, 0, 0, 1 };
+    const float Pp[4][2] = { {x0,y0},{x1,y0},{x0,y1},{x1,y1} };
+    uint32_t i;
+
+    for (i = 0; i < 16; i++)
+        mf(0x0680 + 4 * i, I[i]);
+    for (i = 0; i < 4; i++)
+        mf(0x0A20 + 4 * i, 0.0f);
+    mf(0x0394, 0.0f);
+    mf(0x0398, 16777215.0f);
+    m(0x1E94, 0);
+    for (i = 0; i < 4; i++) {
+        float p3[3], tc[2];
+        uint32_t c = tint ? col((int)i + 40) : 0xFFFFFFFFu;
+        p3[0] = Pp[i][0]; p3[1] = Pp[i][1]; p3[2] = 0.0f;
+        tc[0] = Pp[i][0] - x0; tc[1] = Pp[i][1] - y0;
+        memcpy(s_mem + POS_AT + 12u * i, p3, 12);
+        memcpy(s_mem + DIFF_AT + 4u * i, &c, 4);
+        memcpy(s_mem + TC_AT + 8u * i, tc, 8);
+    }
+    m(0x1720, POS_AT);  m(0x1760, 2 | (3 << 4) | (12 << 8));
+    m(0x172C, DIFF_AT); m(0x176C, 0 | (4 << 4) | (4 << 8));
+    m(0x1744, TC_AT);   m(0x1784, 2 | (2 << 4) | (8 << 8));
+    m(0x1B00, tex);
+    m(0x1B04, (0x12u << 8) | (1u << 16) | (6u << 20) | (6u << 24));
+    m(0x1B10, tpitch << 16);
+    m(0x1B1C, (tw << 16) | th);
+    m(0x17FC, 5);
+    m(0x1800, 0u | (1u << 16));                  /* 0 1 2, 1 3 2 */
+    m(0x1800, 2u | (1u << 16));
+    m(0x1800, 3u | (2u << 16));
+    m(0x17FC, 0);
+}
+
+/* s31: the frame of s3 with an indexed mesh over a corner of P. */
+static void s31_seq(int mode, uint32_t *region)
+{
+    int i, v;
+    uint32_t a[7], c[7];
+
+    nv2a_gpu_test_set_indexed(mode);
+    nv2a_gpu_test_idx_stats(a);
+    for (i = 1; i <= 3; i++) {
+        frame(i);
+        surface(P, 64, 64, 256, 1);
+        iquad(24, 14, 36, 26, WHITE_TEX, 64, 64, 256, 1);
+        nv2a_pb_exec_sync();
+        flip();
+    }
+    CHECK(shown_flip());                     /* the next tick: the journal is drawn, frame 3 shown */
+    check_frame(3, __LINE__);
+    CHECK(!shown_flip());
+    CHECK(shown_flip());
+    check_frame(3, __LINE__);
+    for (v = 0; v < 12 * 12; v++)
+        region[v] = px(P, 24u + (uint32_t)(v % 12), 14u + (uint32_t)(v / 12));
+    nv2a_gpu_test_idx_stats(c);
+    if (mode)
+        CHECK(c[0] > a[0]);
+    else
+        CHECK(c[0] == a[0]);
+}
+
+static void s31(void)
+{
+    uint32_t r1[144], r0[144], ready, distinct = 0, v;
+
+    nv2a_pb_exec_set_vsh_threads(8);
+    nv2a_pb_exec_set_vsh_min_parallel(0);
+    nv2a_pb_exec_test_tick(1);
+    s31_seq(1, r1);
+    ready = st(ST_RP_READY);
+    CHECK(ready == 1);                       /* the journal was replayed at the shown flip */
+    s31_seq(0, r0);                          /* ticks 7..12: the same parity as 1..6 */
+    CHECK(st(ST_RP_READY) == ready + 1);
+    CHECK(memcmp(r1, r0, sizeof r1) == 0);
+    for (v = 1; v < 144; v++)
+        distinct += r1[v] != r1[0];
+    CHECK(distinct > 20);                    /* the mesh is in the picture, with its colours */
+    CHECK(st(ST_STALE) == 0);
+    printf("s31: replayed %u, mesh pixels differing from the first %u\n", st(ST_RP_READY), distinct);
+}
+
+/* s32: s22 (a draw for the boundary) with the full-screen overwrites as indexed quads. */
+static void s32_frame(int i)
+{
+    (void)i;
+    frame_head();
+    surface(P, 64, 64, 256, 1);
+    iquad(0, 0, 64, 64, WHITE_TEX, 64, 64, 256, 0);            /* the boundary */
+    surface(A, 32, 32, 128, 0);
+    clear(0xF0, acol(i));
+    surface(T, 64, 64, 256, 0);
+    iquad(0, 0, 64, 64, A, 32, 32, 128, 0);                    /* T overwritten whole */
+    surface(P, 64, 64, 256, 1);
+    rect(0, 32, 32, 64, T, 64, 64, 256, 0, 0, 0);              /* ... and read */
+    nv2a_pb_exec_sync();
+}
+
+static void s32(void)
+{
+    int i, shown = 0;
+    uint32_t c0[7], c1[7];
+
+    nv2a_pb_exec_set_vsh_threads(8);
+    nv2a_pb_exec_set_vsh_min_parallel(0);
+    nv2a_gpu_test_set_indexed(1);
+    nv2a_gpu_test_idx_stats(c0);
+    nv2a_pb_exec_test_tick(1);
+    for (i = 1; i <= 12; i++) {
+        s32_frame(i);
+        if (shown_flip()) {
+            uint32_t a = px(P, 50, 50), b = px(P, 20, 50);
+            if (a != 0xFFFFFFFFu || b != acol(i)) {
+                printf("FAIL: frame %d: P(50,50) %08X want white, (20,50) %08X want %08X\n",
+                       i, a, b, acol(i));
+                s_fail = 1;
+            }
+            shown++;
+        }
+    }
+    nv2a_gpu_test_idx_stats(c1);
+    printf("s32: shown %d, dropped %u, replayed %u/%u/%u, stale %u, indexed draws %u\n", shown,
+           st(ST_DROPPED), st(ST_RP_READY), st(ST_RP_OBSERVED), st(ST_RP_NOTSELF), st(ST_STALE),
+           c1[0] - c0[0]);
+    CHECK(c1[0] > c0[0]);                    /* the quads went indexed */
+    CHECK(shown == 6);
+    CHECK(st(ST_DROPPED) == 5);
+    CHECK(st(ST_RP_READY) + st(ST_RP_OBSERVED) + st(ST_RP_NOTSELF) + st(ST_RP_FULL) == 0);
+    CHECK(st(ST_STALE) == 0);
+}
+
 static HWND hidden_window(void)
 {
     WNDCLASSW wc;
@@ -1513,6 +1663,8 @@ int main(int argc, char **argv)
     else if (!strcmp(sc, "s28b")) s29(1);
     else if (!strcmp(sc, "s29")) s29(0);
     else if (!strcmp(sc, "s30")) s30();
+    else if (!strcmp(sc, "s31")) s31();
+    else if (!strcmp(sc, "s32")) s32();
     else { printf("unknown scenario %s\n", sc); return 2; }
 
     printf("nv2a_gpu_skip %s: %s\n", sc, s_fail ? "FAILED" : "OK");

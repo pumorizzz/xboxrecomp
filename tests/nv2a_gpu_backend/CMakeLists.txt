@@ -106,7 +106,7 @@ target_compile_definitions(nv2a-gpu-skip-test PRIVATE NV2A_GPU_TEST_HOOKS)
 if(MSVC)
     target_compile_definitions(nv2a-gpu-skip-test PRIVATE _CRT_SECURE_NO_WARNINGS)
 endif()
-foreach(s s1 s1b s2 s3 s4 s5 s6 s7 s7b s8 s8b s9 s10 s10b s11 s12 s13 s14 s15 s16 s17 s18 s19 s19b s20 s21 s22 s22b s23 s24 s25 s25b s26 s26b s26c s27 s28 s28b s29 s30)
+foreach(s s1 s1b s2 s3 s4 s5 s6 s7 s7b s8 s8b s9 s10 s10b s11 s12 s13 s14 s15 s16 s17 s18 s19 s19b s20 s21 s22 s22b s23 s24 s25 s25b s26 s26b s26c s27 s28 s28b s29 s30 s31 s32)
     add_test(NAME nv2a-gpu-skip-${s} COMMAND nv2a-gpu-skip-test ${s})
     # s11: the executor must not wait for a presenter that never gets ready.
     set_tests_properties(nv2a-gpu-skip-${s} PROPERTIES TIMEOUT 120)
@@ -230,3 +230,44 @@ add_test(NAME nv2a-gpu-offclip COMMAND nv2a-gpu-offclip-test)
 add_test(NAME nv2a-gpu-offclip-scaled COMMAND nv2a-gpu-offclip-test)
 set_tests_properties(nv2a-gpu-offclip-scaled PROPERTIES
     ENVIRONMENT "RECOMP_GPU_RASTER_SCALE=3;RECOMP_GPU_RASTER_MSAA=4")
+
+# Indexed draws (RECOMP_GPU_RASTER_INDEXED): each distinct vertex once and the corners as
+# indices; the pixels, the written-back guest RAM and the dirty rectangle are the same bit
+# for bit as the old form's, and the check run finds no corner that differs; at 1x and at
+# 3x3 with 4x MSAA. The frame skip scenarios s31 and s32 are in nv2a-gpu-skip above.
+add_executable(nv2a-gpu-indexed-test nv2a_gpu_indexed_test.c
+    ../../src/kernel/nv2a_pb_exec.c
+    ../../src/kernel/nv2a_vsh_interp.c
+    ../../src/kernel/nv2a_combiner.c
+    ../../src/d3d/nv2a_gpu_d3d11.c
+    ../../src/d3d/nv2a_gpu_prof.c)
+target_include_directories(nv2a-gpu-indexed-test PRIVATE ../../src/kernel ../../src)
+target_link_libraries(nv2a-gpu-indexed-test PRIVATE d3d11 dxgi dxguid d3dcompiler user32)
+target_compile_definitions(nv2a-gpu-indexed-test PRIVATE NV2A_GPU_TEST_HOOKS)
+nv2a_gpu_shaders(nv2a-gpu-indexed-test)
+if(MSVC)
+    target_compile_definitions(nv2a-gpu-indexed-test PRIVATE _CRT_SECURE_NO_WARNINGS)
+endif()
+add_test(NAME nv2a-gpu-indexed COMMAND nv2a-gpu-indexed-test)
+add_test(NAME nv2a-gpu-indexed-scaled COMMAND nv2a-gpu-indexed-test)
+set_tests_properties(nv2a-gpu-indexed-scaled PROPERTIES
+    ENVIRONMENT "RECOMP_GPU_RASTER_SCALE=3;RECOMP_GPU_RASTER_MSAA=4")
+
+# rt_taken's compare of a big dirty target's rows on the vertex helper threads
+# (RECOMP_GPU_RASTER_TAKEN_PAR): the same drops as the serial loop, a changed byte in the
+# first, middle and last row found, nothing changed not taken.
+add_executable(nv2a-gpu-takenpar-test nv2a_gpu_takenpar_test.c
+    ../../src/kernel/nv2a_pb_exec.c
+    ../../src/kernel/nv2a_vsh_interp.c
+    ../../src/kernel/nv2a_combiner.c
+    ../../src/d3d/nv2a_gpu_d3d11.c
+    ../../src/d3d/nv2a_gpu_prof.c)
+target_include_directories(nv2a-gpu-takenpar-test PRIVATE ../../src/kernel ../../src)
+target_link_libraries(nv2a-gpu-takenpar-test PRIVATE d3d11 dxgi dxguid d3dcompiler)
+target_compile_definitions(nv2a-gpu-takenpar-test PRIVATE NV2A_GPU_TEST_HOOKS)
+nv2a_gpu_shaders(nv2a-gpu-takenpar-test)
+if(MSVC)
+    target_compile_definitions(nv2a-gpu-takenpar-test PRIVATE _CRT_SECURE_NO_WARNINGS)
+endif()
+add_test(NAME nv2a-gpu-takenpar COMMAND nv2a-gpu-takenpar-test)
+set_tests_properties(nv2a-gpu-takenpar PROPERTIES TIMEOUT 300)
