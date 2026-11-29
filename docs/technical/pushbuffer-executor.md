@@ -258,7 +258,8 @@ reads, so a back end can shade exactly as the CPU rasteriser does:
   and `vertices_ex` NULL): a corner used to be 156 bytes copied by the executor
   and 128 bytes uploaded by the D3D11 back end, now it is 4 bytes of index
   and a distinct vertex goes over once (an estimate for a heavy Carbon frame:
-  ~51 MB of copies and uploads a flip become ~11 MB; measured figures to follow).
+  ~51 MB of copies and uploads a flip become ~11 MB; the traffic itself was not
+  measured, the executor's time was: see "Executor cost report").
   The stream the GPU draws is the same, in the same order,
   so the picture is the same bit for bit. Vertices a triangle makes itself
   (near-plane and z-plane clipping) follow the batch's own in the base
@@ -493,9 +494,20 @@ Two more steps took the readback out of the frame altogether:
   from a sync, a present or a flip belongs to `flip` and `other`) -- `flip` the present
   and flip calls, and `other` the rest of the work (method decoding, syncs,
   state), so that the fields add up to the work. Deck imitation (4 threads,
-  Matron to Jesse), windows from 38 k runs a flip: work 8.8 ms = dedup 0.27 +
+  Matron to Jesse), windows from 38 k runs a flip, before the target compare
+  on the helpers and the indexed draws: work 8.8 ms = dedup 0.27 +
   vertices 3.55 (own 2.67, wait 0.16, alone 0.60) + triangles 1.79 + back end 1.79
-  (taken 0.75, textures 0.25, upload 0.52) + flip 0.24 + other 1.16. The line after `[GPURAST]`, `[GPURAST] epochs N (methods, scan
+  (taken 0.75, textures 0.25, upload 0.52) + flip 0.24 + other 1.16. With the
+  parallel target compare and the indexed draws the same windows cost 7.64 ms
+  (taken 0.32, triangles 1.37, upload 0.25; fit 0.88 + 0.157 ms per thousand
+  runs, 7.1 ms at 40 k against 8.4; with 6 threads 7.3 against 8.3). On the
+  Deck (6 threads, Matron to Jesse, windows from 38 k, 15 of them): work 13.1 ms =
+  dedup 0.45 + vertices 5.63 (own 4.09, wait 0.48, alone 0.86) + triangles
+  1.97 + back end 2.78 (taken 1.63, textures 0.35, upload 0.26) + flip 0.06 +
+  other 2.23; fit 1.70 + 0.275 ms per thousand runs, 12.7 ms at 40 k (14.6
+  before this stage), the worst window 14.01 ms at 47.8 k runs (16.26). `taken`
+  is still the dearest part of the back end on the Deck, 2-3 times its PC cost.
+  The line after `[GPURAST]`, `[GPURAST] epochs N (methods, scan
   ends, flips); compared: taken ... check ... ; hashed: textures ... frame skip
   ...; order syncs kept N; stale (verify on|off): textures, targets, taken`,
   counts per 10 s window. `[GPU] ... fps` is unchanged. The line before them,
